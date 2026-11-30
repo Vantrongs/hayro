@@ -758,7 +758,7 @@ mod tests {
             .iter()
             .flat_map(|p| p.control_points.iter())
             .map(|row| bounds(row))
-            .reduce(Rect::union);
+            .reduce(|a, b| a.union(b));
         let pattern = EncodedShadingPattern {
             base_transform: Affine::IDENTITY,
             color_space: ColorSpace::device_gray(),
