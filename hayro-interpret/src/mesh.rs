@@ -18,7 +18,6 @@ const COMPONENT_TOLERANCE: f64 = 1. / 32768.;
 struct Target<'a, 'b, P> {
     canvas: &'a mut Canvas<'b, P>,
     meter: &'a mut dyn Meter,
-    pixel_centers: bool,
     vertex_cost: Cost,
 }
 
@@ -66,7 +65,6 @@ pub(crate) fn draw_mesh<'a, P: SamplePixel>(
         _ => return Ok(()),
     };
     let mut target = Target {
-        pixel_centers: canvas.width > 0,
         canvas,
         meter,
         vertex_cost: Cost::of(n + 4),
@@ -613,7 +611,10 @@ fn draw_patch_rows<P: SamplePixel, const N: usize>(
     colors: &impl MeshColors<N>,
 ) -> Result<(), Exhausted> {
     take(target.meter, Cost::new(1))?;
-    if !target.canvas.is_visible(points.as_flattened()) {
+    if !target
+        .canvas
+        .patch_visible(bounds(points.as_flattened()), target.meter)?
+    {
         return Ok(());
     }
     if remaining > 0 {
@@ -683,11 +684,7 @@ fn draw_patch_strip<P: SamplePixel>(
     } else {
         bounds(&top).union(bounds(&bottom))
     };
-    if !area.overlaps(target.canvas.bounds())
-        || (target.pixel_centers
-            && ((area.y0 - 0.5).ceil() >= (area.y1 - 0.5).ceil()
-                || (area.x0 - 0.5).ceil() >= (area.x1 - 0.5).ceil()))
-    {
+    if !target.canvas.patch_visible(area, target.meter)? {
         return Ok(());
     }
     if width == 1 {
@@ -730,6 +727,205 @@ mod tests {
         }
     }
 
+    struct Work(u64);
+    impl Meter for Work {
+        fn work(&mut self, cost: Cost) -> bool {
+            if let Some(left) = self.0.checked_sub(cost.steps()) {
+                self.0 = left;
+                true
+            } else {
+                false
+            }
+        }
+        fn hold(&mut self, _: usize) -> bool {
+            true
+        }
+    }
+
+    fn sample_patches(
+        patches: Vec<Patch>,
+        points: &[Point],
+        work: u64,
+    ) -> Vec<crate::encode::ShadingSample> {
+        use crate::color::{AlphaColor, ColorSpace};
+        use crate::encode::EncodedShadingType;
+        let pattern = EncodedShadingPattern {
+            base_transform: Affine::IDENTITY,
+            color_space: ColorSpace::device_gray(),
+            background_color: AlphaColor::TRANSPARENT,
+            shading_type: EncodedShadingType::Mesh(EncodedMeshShading {
+                shading_type: ShadingType::PatchMesh {
+                    patches,
+                    domain: [0., 1.],
+                    function: None,
+                }
+                .into(),
+                unit_components: true,
+            }),
+            opacity: 1.,
+            transfer_function: None,
+        };
+        let mut samples = Vec::new();
+        pattern
+            .sample_points_samples_metered(points, &mut Work(work), |s| samples.push(s))
+            .unwrap();
+        samples
+    }
+
+    #[test]
+    fn rounded_edge_coverage_is_independent_of_the_other_points() {
+        let mut patch = Patch {
+            control_points: std::array::from_fn(|i| {
+                std::array::from_fn(|j| Point::new((i + 3 - j) as f64, j as f64 - 2.))
+            }),
+            colors: [[1.; 2]; 2].map(|r| r.map(|v| smallvec::smallvec![v])),
+        };
+        patch.control_points[0][3].x = 2_f64.powi(-56);
+        let point = Point::new(0., 1_f64.next_down());
+        let points = [point, Point::new(2., -10.), Point::new(2., 0.)];
+        for n in [2, 3] {
+            assert_eq!(
+                sample_patches(vec![patch.clone()], &points[..n], 1000)[0],
+                crate::encode::ShadingSample::Painted([1.; 4])
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_sparse_coordinates_fit_the_patch_work_budget() {
+        for transpose in [false, true] {
+            let pt = |x, y| {
+                if transpose {
+                    Point::new(y, x)
+                } else {
+                    Point::new(x, y)
+                }
+            };
+            let mut net = std::array::from_fn(|i| std::array::from_fn(|j| pt(i as f64, j as f64)));
+            net[3][1] = pt(8., 1.);
+            let patches = (0..1000)
+                .map(|k| Patch {
+                    control_points: net,
+                    colors: [[(k % 2) as f32; 2]; 2].map(|r| r.map(|v| smallvec::smallvec![v])),
+                })
+                .collect();
+            let mut points: Vec<_> = (0..500)
+                .flat_map(|k| {
+                    let offset = f64::from(k) / 500.;
+                    [pt(6., -1. - offset), pt(6., 4. + offset)]
+                })
+                .collect();
+            points.push(pt(100., 1.));
+            assert_eq!(
+                sample_patches(patches, &points, 350_000),
+                vec![crate::encode::ShadingSample::Outside; points.len()]
+            );
+        }
+    }
+
+    #[test]
+    fn dense_patch_prunes_rows_and_strips_within_the_work_budget() {
+        let colors = [[1.; 2]; 2].map(|r| r.map(|v| smallvec::smallvec![v]));
+        let patch = CanvasPatch {
+            points: std::array::from_fn(|i| {
+                std::array::from_fn(|j| Point::new(i as f64 / 3., j as f64 / 3.))
+            }),
+            colors: &colors,
+        };
+        let mut canvas = Canvas::new(1, 1, [0.; 4]);
+        let mut target = Target {
+            canvas: &mut canvas,
+            meter: &mut Work(48),
+            vertex_cost: Cost::new(1),
+        };
+        draw_patch(&mut target, &patch, 8, &Gray).unwrap();
+        assert_eq!(canvas.pixels, [[1.; 4]]);
+    }
+
+    #[test]
+    fn three_sparse_locations_reserve_both_triangle_searches() {
+        let positions = [Point::new(-1., 0.), Point::new(1., 0.), Point::new(2., 0.)];
+        let draw = |steps| {
+            let mut canvas = Canvas::for_points(&positions, [0.; 4], &mut Unmetered).unwrap();
+            canvas.fill_triangle(
+                [
+                    Point::new(-0.2, 0.),
+                    Point::new(0.2, 0.),
+                    Point::new(0., 1.),
+                ],
+                [[1.]; 3],
+                &|v| Gray.shade(v),
+                Cost::ZERO,
+                &mut Work(steps),
+            )
+        };
+        assert_eq!(draw(5), Err(Exhausted));
+        assert_eq!(draw(6), Ok(()));
+    }
+
+    #[test]
+    fn patch_bounds_keep_dense_centers_and_arbitrary_edge_samples() {
+        let area = Rect::new(0.25, 0.25, 0.5, 0.5);
+        let mut dense = Canvas::new(2, 2, [0.; 4]);
+        assert!(!dense.patch_visible(area, &mut Unmetered).unwrap());
+        assert!(
+            dense
+                .patch_visible(Rect::new(0.5, 0.5, 0.75, 0.75), &mut Unmetered)
+                .unwrap()
+        );
+        for points in [
+            [Point::new(-1., 0.), Point::new(0.5, 0.5)],
+            [Point::new(0., -1.), Point::new(0.5, 0.5)],
+        ] {
+            let mut sparse = Canvas::for_points(&points, [0.; 4], &mut Unmetered).unwrap();
+            assert!(sparse.patch_visible(area, &mut Unmetered).unwrap());
+        }
+    }
+
+    #[test]
+    fn sparse_patch_only_draws_the_leaves_with_samples() {
+        use std::cell::Cell;
+
+        struct Count(Cell<usize>);
+        impl MeshColors<1> for Count {
+            fn values(&self, c: &[f32]) -> [f32; 1] {
+                Gray.values(c)
+            }
+            fn shade(&self, v: &[f32; 1]) -> [f32; 4] {
+                Gray.shade(v)
+            }
+            fn cost(&self) -> Cost {
+                self.0.set(self.0.get() + 1);
+                Cost::ZERO
+            }
+        }
+
+        let colors = [[1.; 2]; 2].map(|r| r.map(|v| smallvec::smallvec![v]));
+        let patch = CanvasPatch {
+            points: std::array::from_fn(|i| {
+                std::array::from_fn(|j| Point::new(i as f64, j as f64))
+            }),
+            colors: &colors,
+        };
+        let draw = |points: &[Point]| {
+            let paint = Count(Cell::new(0));
+            let mut canvas = Canvas::for_points(points, [0.; 4], &mut Unmetered).unwrap();
+            let mut target = Target {
+                canvas: &mut canvas,
+                meter: &mut Unmetered,
+                vertex_cost: Cost::new(1),
+            };
+            draw_patch(&mut target, &patch, 8, &paint).unwrap();
+            (paint.0.get(), canvas.pixels)
+        };
+        let outside = [Point::new(-1., 1.), Point::new(1., -1.)];
+        assert_eq!(draw(&outside), (0, vec![[0.; 4]; 2]));
+        assert_eq!(
+            draw(&[outside[0], Point::new(1., 2.), outside[1]]),
+            (2, vec![[0.; 4], [1.; 4], [0.; 4]])
+        );
+    }
+
     #[test]
     fn folded_patch_coverage_matches_fine_subdivision() {
         let colors = [[0., 0.], [0., 0.]].map(|row| row.map(|v| smallvec::smallvec![v]));
@@ -755,7 +951,6 @@ mod tests {
                     canvas: &mut canvas,
                     meter: &mut Unmetered,
                     vertex_cost: Cost::new(1),
-                    pixel_centers: true,
                 };
                 draw_patch(&mut target, &patch, depth, &Gray).unwrap();
                 canvas.pixels
@@ -810,7 +1005,6 @@ mod tests {
             canvas: &mut canvas,
             meter: &mut Unmetered,
             vertex_cost: Cost::new(1),
-            pixel_centers: true,
         };
         Pieces::Patches(&patches, depths)
             .draw(&mut target, Affine::IDENTITY, &Gray)
