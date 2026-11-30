@@ -488,6 +488,7 @@ fn page_queries(page: usize, size: [f32; 2]) -> [ExtractionQuery; 3] {
 fn pages_drawn_with_entries_leading_to_one_object_are_copied_with_its_colors() {
     for whole in [true, false] {
         let source = Pdf::new(rc4::aliased(whole)).unwrap();
+        assert!(source.pages().iter().all(|p| p.stored_contents().is_none()));
         for pages in [&[0][..], &[1], &[0, 1], &[1, 0]] {
             for kind in 0..3 {
                 let queries: Vec<_> = pages
@@ -1025,4 +1026,199 @@ fn a_self_carried_resource_reports_its_object_number() {
             matches!(run(&source, &[query]), Err(ExtractionError::UnreadablePage(0, id)) if id == ObjRef::new(5, 0))
         );
     }
+}
+
+#[test]
+fn shared_contents_keep_each_forms_resources_and_validate_changed_sequences() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use hayro_syntax::work::TOLD;
+    use std::io::Write;
+    let page = |contents: &str, logo: u32| {
+        format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {contents} /Resources << /XObject << /Logo {logo} 0 R >> >> >>"
+    ).into_bytes()
+    };
+    let mut ops = vec![b' '; 65536];
+    ops.extend_from_slice(b"/Logo");
+    let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+    zip.write_all(&ops).unwrap();
+    let zipped = zip.finish().unwrap();
+    let source = Pdf::new(fixtures::file(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R 6 0 R] >>".to_vec(),
+            page("[7 0 R 8 0 R]", 10),
+            page("[12 0 R 13 0 R]", 11),
+            page("[8 0 R 7 0 R]", 10),
+            page("[7 0 R 9 0 R]", 10),
+            fixtures::stream("/Filter /FlateDecode", &zipped),
+            fixtures::stream("", b"Do"),
+            fixtures::stream("/Filter /FlateDecode", b"broken"),
+            fixtures::stream("", b"1 g"),
+            fixtures::stream("", b"0 g"),
+            fixtures::stream("/Filter /FlateDecode", &zipped),
+            fixtures::stream("", b"Do"),
+        ],
+        "",
+    ))
+    .unwrap();
+    let queries = [0, 1, 2, 3].map(ExtractionQuery::new_xobject);
+    let work = |qs: &[ExtractionQuery]| {
+        TOLD.set(0);
+        let result = run(&source, qs).unwrap();
+        (TOLD.get(), result)
+    };
+    let (one, _) = work(&queries[..1]);
+    let (two, _) = work(&queries[..2]);
+    assert!(
+        one >= ops.len() && two == one,
+        "decoded bytes: {one}, {two}"
+    );
+    let (_, result) = work(&queries);
+    let copy = reread(&result);
+    for (i, color) in [b"1 g", b"0 g"].iter().enumerate() {
+        let form = get(&copy, result.root_refs[i].unwrap());
+        assert_eq!(
+            form.decoded().unwrap().as_ref(),
+            [ops.as_slice(), b" Do "].concat()
+        );
+        let resources = form.dict().get::<Dict<'_>>(b"Resources").unwrap();
+        let logos = resources.get::<Dict<'_>>(b"XObject").unwrap();
+        assert_eq!(
+            logos
+                .get::<Stream<'_>>(b"Logo")
+                .unwrap()
+                .decoded()
+                .unwrap()
+                .as_ref(),
+            *color
+        );
+    }
+    assert_eq!(
+        get(&copy, result.root_refs[2].unwrap())
+            .decoded()
+            .unwrap()
+            .as_ref(),
+        [b"Do ".as_slice(), &ops, b" "].concat()
+    );
+    assert!(
+        matches!(result.root_refs[3],Err(ExtractionError::Content(3,ContentError::Decode(Some(id),_))) if id.obj_number == 9)
+    );
+}
+
+#[test]
+fn stored_content_requires_direct_decoding_inputs_and_preserves_separators() {
+    let source = |contents: &str, dict: &str| {
+        Pdf::new(fixtures::one_page(
+            200,
+            &format!("/Contents {contents}"),
+            vec![
+                fixtures::stream(dict, b"q"),
+                b"1".to_vec(),
+                b"<< /Predictor 1 >>".to_vec(),
+                b"/FlateDecode".to_vec(),
+            ],
+        ))
+        .unwrap()
+    };
+    let plain = source("4 0 R", "");
+    let array = source("[4 0 R]", "");
+    let filter = source("4 0 R", "/Filter /FlateDecode");
+    let param = source(
+        "4 0 R",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+    );
+    let key = plain.pages()[0].stored_contents().unwrap();
+    assert!(Some(&key) != array.pages()[0].stored_contents().as_ref());
+    let filtered = filter.pages()[0].stored_contents().unwrap();
+    assert!(key != filtered && Some(&filtered) != param.pages()[0].stored_contents().as_ref());
+    for entries in [
+        "/Filter 7 0 R",
+        "/Filter /FlateDecode /DecodeParms 6 0 R",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 5 0 R >>",
+        "/F (external)",
+    ] {
+        assert!(
+            source("4 0 R", entries).pages()[0]
+                .stored_contents()
+                .is_none(),
+            "{entries}"
+        );
+    }
+}
+
+#[test]
+fn stored_content_compares_repeated_references_across_distinct_copies() {
+    let source = |refs: &str| {
+        Pdf::new(fixtures::one_page(
+            200,
+            &format!("/Contents [{}]", refs.repeat(32)),
+            vec![fixtures::stream("", b"q Q"); 2],
+        ))
+        .unwrap()
+    };
+    let first = source("4 0 R 5 0 R 4 0 R ");
+    let copy = source("5 0 R 4 0 R 5 0 R ");
+    let different_order = source("5 0 R 4 0 R 4 0 R ");
+    let key = first.pages()[0].stored_contents().unwrap();
+    assert!(key == copy.pages()[0].stored_contents().unwrap());
+    assert!(key != different_order.pages()[0].stored_contents().unwrap());
+}
+
+#[test]
+fn repeated_content_references_read_the_padded_body_once() {
+    use hayro_syntax::work::BODIES_READ;
+
+    let work = |repeats, padding, broken| {
+        let data = fixtures::stored_zlib(b"q Q", 3);
+        let mut stream = fixtures::stream(
+            "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+            &data,
+        );
+        let end = stream.len() - b"endstream".len();
+        stream.splice(end..end, std::iter::repeat_n(b' ', padding));
+        let tail = if broken { "5 0 R" } else { "" };
+        let contents = format!("/Contents [{}{tail}]", "4 0 R ".repeat(repeats));
+        let pdf = Pdf::new(fixtures::one_page(
+            200,
+            &contents,
+            vec![stream, fixtures::stream("/Filter /FlateDecode", b"broken")],
+        ))
+        .unwrap();
+        let pages = pdf.pages();
+        BODIES_READ.set(0);
+        assert!(pages[0].stored_contents().is_some());
+        let examined = BODIES_READ.get();
+        let result = run(
+            &pdf,
+            &[
+                ExtractionQuery::new_xobject(0),
+                ExtractionQuery::new_page(0),
+            ],
+        )
+        .unwrap();
+        if broken {
+            assert!(
+                matches!(result.root_refs[0], Err(ExtractionError::Content(0, ContentError::Decode(Some(id), _))) if id.obj_number == 5)
+            );
+        } else {
+            let copy = reread(&result);
+            assert_eq!(
+                get(&copy, result.root_refs[0].unwrap())
+                    .decoded()
+                    .unwrap()
+                    .as_ref(),
+                b"q Q ".repeat(repeats)
+            );
+        }
+        examined
+    };
+    let one = work(1, 4096, false);
+    let many = work(32, 0, false);
+    let combined = work(32, 4096, false);
+    assert!(
+        combined <= one + many,
+        "{combined} body bytes, padded once {one}, unpadded repeats {many}"
+    );
+    work(32, 4096, true);
 }

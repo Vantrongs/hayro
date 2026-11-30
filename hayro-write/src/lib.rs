@@ -25,6 +25,7 @@ use hayro_syntax::xref::ContentKey;
 use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref};
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::rc::Rc;
 
 pub use hayro_syntax;
 use hayro_syntax::Pdf;
@@ -43,7 +44,7 @@ pub fn extract<'a>(
         return Err(ExtractionError::UnreadablePageTree(id.into()));
     }
     let xref = pdf.xref();
-    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings);
+    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings, queries.len() > 1);
 
     let mut oc_properties = None;
     for query in queries {
@@ -85,6 +86,7 @@ pub fn extract<'a>(
 
         ctx.root_refs.push(res);
     }
+    ctx.encoded = None;
 
     let single_source = queries.iter().any(|q| {
         matches!(
@@ -238,6 +240,11 @@ impl ExtractionResult {
 
 type StreamKey = (Vec<u8>, usize, u64);
 
+#[derive(Default)]
+struct ContentCache<'a> {
+    last: Option<(hayro_syntax::page::StoredContents<'a>, Rc<Vec<u8>>)>,
+}
+
 struct ExtractionContext<'a> {
     chunks: Vec<Chunk>,
     copies: hash::Map<ContentKey<'a>, Ref>,
@@ -254,6 +261,7 @@ struct ExtractionContext<'a> {
     pdf: &'a Pdf,
     new_ref: Box<dyn FnMut() -> Ref + 'a>,
     page_contents: hash::Map<PageKey<'a>, Ref>,
+    encoded: Option<ContentCache<'a>>,
     page_tree_parent_ref: Ref,
     chunk_settings: ChunkSettings,
 }
@@ -263,6 +271,7 @@ impl<'a> ExtractionContext<'a> {
         mut new_ref: Box<dyn FnMut() -> Ref + 'a>,
         pdf: &'a Pdf,
         chunk_settings: ChunkSettings,
+        reuse_content: bool,
     ) -> Self {
         let page_tree_parent_ref = new_ref();
         Self {
@@ -280,6 +289,7 @@ impl<'a> ExtractionContext<'a> {
             pdf,
             new_ref,
             page_contents: hash::Map::default(),
+            encoded: reuse_content.then(ContentCache::default),
             root_refs: Vec::new(),
             page_tree_parent_ref,
             chunk_settings,
@@ -471,7 +481,8 @@ fn write_page<'a>(
     let stream_ref = if let Some(cached) = ctx.page_contents.get(&key) {
         *cached
     } else {
-        let content = encoded_content(page).map_err(|e| ExtractionError::Content(page_idx, e))?;
+        let content = encoded_content(page, ctx.encoded.as_mut())
+            .map_err(|e| ExtractionError::Content(page_idx, e))?;
         let stream_ref = ctx.new_ref();
 
         chunk
@@ -550,7 +561,7 @@ fn copy_xobject<'a>(
     ctx: &mut ExtractionContext<'a>,
 ) -> Result<Ref, ContentError> {
     let xobj_ref = ctx.new_ref();
-    let encoded_stream = encoded_content(page)?;
+    let encoded_stream = encoded_content(page, ctx.encoded.as_mut())?;
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
     x_object.deref_mut().filter(Filter::FlateDecode);
@@ -599,12 +610,33 @@ fn copy_xobject<'a>(
     Ok(xobj_ref)
 }
 
-fn encoded_content(page: &Page<'_>) -> Result<Vec<u8>, ContentError> {
-    use std::io::Write;
+fn encoded_content<'a>(
+    page: &Page<'a>,
+    cache: Option<&mut ContentCache<'a>>,
+) -> Result<Rc<Vec<u8>>, ContentError> {
+    const MAX_CACHED_BYTES: usize = 16 << 20;
+    let Some(cache) = cache else {
+        return encode_page_stream(page);
+    };
+    let key = page.stored_contents();
+    if let (Some(key), Some((cached, bytes))) = (&key, &cache.last)
+        && cached == key
+    {
+        return Ok(Rc::clone(bytes));
+    }
+    cache.last = None;
+    let bytes = encode_page_stream(page)?;
+    if bytes.len() <= MAX_CACHED_BYTES {
+        cache.last = key.map(|k| (k, Rc::clone(&bytes)));
+    }
+    Ok(bytes)
+}
 
+fn encode_page_stream(page: &Page<'_>) -> Result<Rc<Vec<u8>>, ContentError> {
+    use std::io::Write;
     let mut encoder = encoder();
     page.try_page_stream_to(&mut |data| encoder.write_all(data).unwrap())?;
-    Ok(encoder.finish().unwrap())
+    Ok(Rc::new(encoder.finish().unwrap()))
 }
 
 fn write_form<'a>(
