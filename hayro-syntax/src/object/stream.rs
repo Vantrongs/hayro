@@ -274,6 +274,28 @@ impl<'a> Stream<'a> {
         }
     }
 
+    pub(crate) fn stored_content(&self) -> Option<(&'a [u8], &'a [u8])> {
+        let dict = self.dict();
+        if !matches!(dict.ctx().xref().decryptor(), Decryptor::None) || dict.decoding().is_some() {
+            return None;
+        }
+        for key in dict.keys() {
+            let allowed = match key.as_ref() {
+                LENGTH => matches!(dict.get_written(&key)?, Written::Number(_)),
+                FILTER => {
+                    matches!(dict.get_written(&key)?, Written::Name(n) if n.as_ref() == b"FlateDecode")
+                }
+                DECODE_PARMS => matches!(dict.get_written(&key)?, Written::Dict(params)
+                    if params.keys().all(|p| matches!(params.get_written(p), Some(Written::Number(_))))),
+                _ => false,
+            };
+            if !allowed {
+                return None;
+            }
+        }
+        Some((dict.data(), self.data))
+    }
+
     pub(crate) fn new(data: &'a [u8], dict: Dict<'a>) -> Self {
         Self { dict, data }
     }

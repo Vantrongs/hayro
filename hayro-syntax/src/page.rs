@@ -103,6 +103,28 @@ pub enum ContentError {
     Decode(Option<ObjectIdentifier>, DecodeFailure),
 }
 
+/// Ordered self-contained stream dictionaries and payloads, including array separator semantics.
+#[derive(Eq)]
+pub struct StoredContents<'a> {
+    array: bool,
+    unique: Vec<(&'a [u8], &'a [u8])>,
+    order: Vec<usize>,
+}
+
+impl PartialEq for StoredContents<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: &[u8], b: &[u8]| core::ptr::eq(a, b) || a == b;
+        self.array == other.array
+            && self.order == other.order
+            && self.unique.len() == other.unique.len()
+            && self.unique.iter().zip(&other.unique).all(
+                |((dict, data), (other_dict, other_data))| {
+                    same(dict, other_dict) && same(data, other_data)
+                },
+            )
+    }
+}
+
 /// A page dictionary with its effective resources, boxes and rotation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct PageKey<'a> {
@@ -379,6 +401,52 @@ impl<'a> Page<'a> {
         let mut content = vec![];
         self.try_page_stream_to(&mut |data| content.extend_from_slice(data))?;
         Ok(content)
+    }
+
+    /// Identifies content whose strict decoding depends only on these stored bytes.
+    pub fn stored_contents(&self) -> Option<StoredContents<'a>> {
+        let xref = self.xref();
+        let (key, lost) = xref.apart(|| {
+            let contents = self
+                .inner
+                .get_raw::<Object<'_>>(CONTENTS)?
+                .resolve(&self.ctx)?;
+            match contents {
+                Object::Array(array) => {
+                    let mut resolved = hash::Map::default();
+                    let mut unique = Vec::new();
+                    let order = array
+                        .raw_iter()
+                        .map(|item| {
+                            let key = self.body_key(&item);
+                            let read = || {
+                                let index = unique.len();
+                                unique.push(
+                                    item.resolve(&self.ctx)?.into_stream()?.stored_content()?,
+                                );
+                                Some(index)
+                            };
+                            match key {
+                                Some(key) => *resolved.entry(key).or_insert_with(read),
+                                None => read(),
+                            }
+                        })
+                        .collect::<Option<_>>()?;
+                    Some(StoredContents {
+                        array: true,
+                        unique,
+                        order,
+                    })
+                }
+                Object::Stream(stream) => Some(StoredContents {
+                    array: false,
+                    unique: vec![stream.stored_content()?],
+                    order: Vec::new(),
+                }),
+                _ => None,
+            }
+        });
+        if lost.is_some() { None } else { key }
     }
 
     /// Emits each decoded content stream and the separators between array entries.
