@@ -166,7 +166,11 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
             height: 0,
             pixels: vec![background; points.len()],
             bounds: area,
-            layout: Layout::Points(Sparse { locations, by_x }),
+            layout: Layout::Points(Sparse {
+                locations,
+                by_x,
+                patch_index: None,
+            }),
         })
     }
 
@@ -178,14 +182,21 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
         bounds(points).overlaps(self.bounds())
     }
 
-    pub(crate) fn may_contain_samples(&self, area: Rect) -> bool {
-        if let Layout::Points(_) = self.layout {
-            return area.overlaps(self.bounds);
+    pub(crate) fn patch_visible(
+        &mut self,
+        area: Rect,
+        meter: &mut dyn Meter,
+    ) -> Result<bool, Exhausted> {
+        if !area.overlaps(self.bounds) {
+            return Ok(false);
         }
-        pixel_index(area.x0, self.bounds.x0, self.width)
-            < pixel_index(area.x1, self.bounds.x0, self.width)
-            && pixel_index(area.y0, self.bounds.y0, self.height)
-                < pixel_index(area.y1, self.bounds.y0, self.height)
+        let Layout::Points(sparse) = &mut self.layout else {
+            return Ok(pixel_index(area.x0, self.bounds.x0, self.width)
+                < pixel_index(area.x1, self.bounds.x0, self.width)
+                && pixel_index(area.y0, self.bounds.y0, self.height)
+                    < pixel_index(area.y1, self.bounds.y0, self.height));
+        };
+        sparse.patch_visible(area, meter)
     }
 
     pub(crate) fn fill_triangle<const N: usize>(
@@ -239,7 +250,11 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
             };
             take(
                 meter,
-                Cost::new(2 * u64::from(sparse.locations.len().max(1).ilog2() + 1)),
+                Cost::new(
+                    2 * u64::from(
+                        usize::BITS - sparse.locations.len().saturating_sub(1).leading_zeros() + 1,
+                    ),
+                ),
             )?;
             if !lo.is_finite() || !hi.is_finite() {
                 return Ok(());
@@ -437,14 +452,142 @@ fn compact(value: usize) -> Result<u32, Exhausted> {
 }
 
 struct Sparse {
+    patch_index: Option<PatchIndex>,
     locations: Vec<(Point, usize)>,
     by_x: bool,
 }
 
 impl Sparse {
+    fn patch_visible(&mut self, mut area: Rect, meter: &mut dyn Meter) -> Result<bool, Exhausted> {
+        // A y-sorted batch tests x against interpolated spans, which can round past the vertices.
+        if !self.by_x {
+            let slack = edge_x_slack(area);
+            area.x0 -= slack;
+            area.x1 += slack;
+        }
+        if self.locations.len() <= PatchIndex::LEAF_SIZE {
+            take(meter, Cost::of(self.locations.len()))?;
+            return Ok(self
+                .locations
+                .iter()
+                .any(|&(p, _)| contains_sample(area, p)));
+        }
+        let index = match &mut self.patch_index {
+            Some(index) => index,
+            None => self
+                .patch_index
+                .insert(PatchIndex::new(&self.locations, meter)?),
+        };
+        let mut remaining = index.visit_limit;
+        index.intersects(1, &index.points, area, &mut remaining, meter)
+    }
+
     fn axis(p: Point, x: bool) -> f64 {
         if x { p.x } else { p.y }
     }
+}
+
+struct PatchIndex {
+    points: Vec<Point>,
+    bounds: Vec<Rect>,
+    visit_limit: usize,
+}
+
+impl PatchIndex {
+    const LEAF_SIZE: usize = 8;
+    const VISITS_PER_LEVEL: usize = 16;
+
+    fn new(locations: &[(Point, usize)], meter: &mut dyn Meter) -> Result<Self, Exhausted> {
+        let n = locations.len();
+        let nodes = 2 * n.div_ceil(Self::LEAF_SIZE).next_power_of_two();
+        let bytes = nodes
+            .checked_mul(size_of::<Rect>())
+            .and_then(|b| b.checked_add(n * size_of::<Point>()))
+            .ok_or(Exhausted)?;
+        if !meter.hold(bytes) {
+            return Err(Exhausted);
+        }
+        take(
+            meter,
+            crate::function::sorting(Cost::of(n)).times(2) + Cost::of(n) + Cost::of(nodes),
+        )?;
+        let mut points = Vec::new();
+        points.try_reserve_exact(n).map_err(|_| Exhausted)?;
+        points.extend(locations.iter().map(|&(p, _)| p));
+        let mut bounds = Vec::new();
+        bounds.try_reserve_exact(nodes).map_err(|_| Exhausted)?;
+        bounds.resize(nodes, Rect::ZERO);
+        Self::build(&mut bounds, 1, &mut points, true);
+        Ok(Self {
+            points,
+            bounds,
+            visit_limit: Self::VISITS_PER_LEVEL * (n.ilog2() as usize + 1),
+        })
+    }
+
+    fn build(nodes: &mut [Rect], node: usize, points: &mut [Point], by_x: bool) -> Rect {
+        let area = if points.len() <= Self::LEAF_SIZE {
+            bounds(points)
+        } else {
+            let mid = points.len() / 2;
+            points.select_nth_unstable_by(mid, |a, b| {
+                Sparse::axis(*a, by_x).total_cmp(&Sparse::axis(*b, by_x))
+            });
+            let (left, right) = points.split_at_mut(mid);
+            Self::build(nodes, 2 * node, left, !by_x).union(Self::build(
+                nodes,
+                2 * node + 1,
+                right,
+                !by_x,
+            ))
+        };
+        nodes[node] = area;
+        area
+    }
+
+    fn intersects(
+        &self,
+        node: usize,
+        points: &[Point],
+        area: Rect,
+        remaining: &mut usize,
+        meter: &mut dyn Meter,
+    ) -> Result<bool, Exhausted> {
+        // A fragmented query can keep the patch and leave coverage to the rasterizer.
+        if *remaining == 0 {
+            return Ok(true);
+        }
+        *remaining -= 1;
+        take(meter, Cost::new(1))?;
+        if !self.bounds[node].overlaps(area) {
+            return Ok(false);
+        }
+        if points.len() <= Self::LEAF_SIZE {
+            take(meter, Cost::of(points.len()))?;
+            return Ok(points.iter().any(|&p| contains_sample(area, p)));
+        }
+        let (left, right) = points.split_at(points.len() / 2);
+        Ok(self.intersects(2 * node, left, area, remaining, meter)?
+            || self.intersects(2 * node + 1, right, area, remaining, meter)?)
+    }
+}
+
+fn contains_sample(area: Rect, point: Point) -> bool {
+    (area.x0..=area.x1).contains(&point.x) && (area.y0..=area.y1).contains(&point.y)
+}
+
+fn edge_x_slack(area: Rect) -> f64 {
+    let width = area.width();
+    let coarse = 4. * width;
+    if !(width * area.height()).is_finite() || !coarse.is_finite() {
+        return f64::INFINITY;
+    }
+    // Here distinct y endpoints differ by at least half an ulp at sqrt(MIN_POSITIVE).
+    if area.y0 >= f64::MIN_POSITIVE.sqrt() || area.y1 <= -f64::MIN_POSITIVE.sqrt() {
+        return 16. * f64::EPSILON * area.x0.abs().max(area.x1.abs()).max(1.);
+    }
+    // Even for subnormals, rounding the product and quotient can each at most double their magnitude.
+    coarse
 }
 
 fn center(origin: f64, index: usize) -> f64 {
@@ -477,6 +620,21 @@ pub(crate) fn bounds(points: &[Point]) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_patch_visibility_uses_cropped_grid_centers() {
+        let mut canvas = Canvas::new(4, 4, [0.; 4]);
+        canvas.set_grid_origin(kurbo::Vec2::new(1.25, 2.125));
+        let (x, y) = (2.75_f64, 3.625_f64);
+        let mut meter = crate::encode::Unmetered;
+        for (area, visible) in [
+            (Rect::new(x, y, x.next_up(), y.next_up()), true),
+            (Rect::new(x - 0.5, y, x, y.next_up()), false),
+            (Rect::new(x, y - 0.5, x.next_up(), y), false),
+        ] {
+            assert_eq!(canvas.patch_visible(area, &mut meter).unwrap(), visible);
+        }
+    }
 
     #[test]
     fn fractional_crop_preserves_half_open_seam() {
