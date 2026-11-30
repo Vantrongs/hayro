@@ -210,7 +210,7 @@ pub enum ShadingType {
     /// A triangle-mesh shading.
     TriangleMesh {
         /// The triangles making up the shading.
-        triangles: Vec<Triangle>,
+        triangles: Mesh<Triangle>,
         /// The decode range for the parameter when the mesh has a function.
         domain: [f32; 2],
         /// An optional function used for calculating the sampled color values.
@@ -219,7 +219,7 @@ pub enum ShadingType {
     /// A coons-patch-mesh or tensor-product-patch-mesh shading.
     PatchMesh {
         /// The patches that make up the shading.
-        patches: Vec<Patch>,
+        patches: Mesh<Patch>,
         /// The decode range for the parameter when the mesh has a function.
         domain: [f32; 2],
         /// An optional function used for calculating the sampled color values.
@@ -227,6 +227,42 @@ pub enum ShadingType {
     },
     /// A shading with no painted geometry.
     Dummy,
+}
+
+/// Decoded mesh elements and the bounds of their control points.
+#[derive(Debug, Clone)]
+pub struct Mesh<T> {
+    elements: Vec<T>,
+    bounds: kurbo::Rect,
+    pub(crate) unit_components: bool,
+}
+
+impl<T> Mesh<T> {
+    fn new(elements: Vec<T>, bounds: Option<kurbo::Rect>, unit_components: bool) -> Self {
+        let bounds = if elements.is_empty() {
+            kurbo::Rect::ZERO
+        } else {
+            bounds.expect("each mesh element has control points")
+        };
+        Self {
+            elements,
+            bounds,
+            unit_components,
+        }
+    }
+
+    /// The allocated capacity in elements.
+    pub fn capacity(&self) -> usize {
+        self.elements.capacity()
+    }
+}
+
+impl<T> std::ops::Deref for Mesh<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.elements
+    }
 }
 
 /// A PDF shading.
@@ -241,11 +277,28 @@ pub struct Shading {
     pub clip_path: Option<BezPath>,
     /// The background color of the shading.
     pub background: Option<SmallVec<[f32; 4]>>,
-    pub(crate) unit_components: bool,
-    pub(crate) mesh_bounds: Option<kurbo::Rect>,
 }
 
 impl Shading {
+    /// The device pixels needed to sample a mesh, including a transparent filter border.
+    pub fn mesh_texture_bounds(&self, transform: Affine) -> Option<kurbo::Rect> {
+        if self.background.is_some() {
+            return None;
+        }
+        let bounds = match self.shading_type.as_ref() {
+            ShadingType::TriangleMesh { triangles, .. } => triangles.bounds,
+            ShadingType::PatchMesh { patches, .. } => patches.bounds,
+            _ => return None,
+        };
+        if bounds.is_zero_area() {
+            return Some(kurbo::Rect::ZERO);
+        }
+        let bounds = transform.transform_rect_bbox(bounds);
+        bounds
+            .is_finite()
+            .then(|| bounds.expand().inflate(1.0, 1.0))
+    }
+
     pub(crate) fn new(dict: &Dict<'_>, stream: Option<&Stream<'_>>, cache: &Cache) -> Option<Self> {
         let object =
             stream.map_or_else(|| Object::Dict(dict.clone()), |s| Object::Stream(s.clone()));
@@ -265,15 +318,13 @@ impl Shading {
 
         let color_space = ColorSpace::new(dict.get(COLORSPACE)?, cache)?;
 
-        let mut mesh_bounds = None;
-        let mut unit_components = false;
-        let mut mesh_decode = || {
+        let mesh_decode = || {
             let decode = dict
                 .get::<Array<'_>>(DECODE)?
                 .iter::<f32>()
                 .collect::<Vec<_>>();
-            unit_components = decode.get(4..)?.iter().all(|v| (0.0..=1.0).contains(v));
-            Some(decode)
+            let unit_components = decode.get(4..)?.iter().all(|v| (0.0..=1.0).contains(v));
+            Some((decode, unit_components))
         };
         let shading_type = match shading_num {
             1 => {
@@ -325,7 +376,7 @@ impl Shading {
                 let bp_comp = dict.get::<u8>(BITS_PER_COMPONENT)?;
                 let bpf = dict.get::<u8>(BITS_PER_FLAG)?;
                 let function = read_function(dict, &color_space);
-                let decode = mesh_decode()?;
+                let (decode, unit_components) = mesh_decode()?;
 
                 let (triangles, bounds) = read_free_form_triangles(
                     stream_data.as_ref(),
@@ -335,10 +386,9 @@ impl Shading {
                     function.is_some(),
                     &decode,
                 )?;
-                mesh_bounds = bounds;
 
                 ShadingType::TriangleMesh {
-                    triangles,
+                    triangles: Mesh::new(triangles, bounds, unit_components),
                     domain: decode.get(4..6)?.try_into().ok()?,
                     function,
                 }
@@ -349,7 +399,7 @@ impl Shading {
                 let bp_coord = dict.get::<u8>(BITS_PER_COORDINATE)?;
                 let bp_comp = dict.get::<u8>(BITS_PER_COMPONENT)?;
                 let function = read_function(dict, &color_space);
-                let decode = mesh_decode()?;
+                let (decode, unit_components) = mesh_decode()?;
                 let vertices_per_row = dict.get::<u32>(VERTICES_PER_ROW)?;
 
                 let (triangles, bounds) = read_lattice_triangles(
@@ -360,10 +410,9 @@ impl Shading {
                     vertices_per_row,
                     &decode,
                 )?;
-                mesh_bounds = bounds;
 
                 ShadingType::TriangleMesh {
-                    triangles,
+                    triangles: Mesh::new(triangles, bounds, unit_components),
                     domain: decode.get(4..6)?.try_into().ok()?,
                     function,
                 }
@@ -375,7 +424,7 @@ impl Shading {
                 let bp_comp = dict.get::<u8>(BITS_PER_COMPONENT)?;
                 let bpf = dict.get::<u8>(BITS_PER_FLAG)?;
                 let function = read_function(dict, &color_space);
-                let decode = mesh_decode()?;
+                let (decode, unit_components) = mesh_decode()?;
 
                 let (patches, bounds) = read_patch_mesh(
                     stream_data.as_ref(),
@@ -390,10 +439,9 @@ impl Shading {
                         PatchKind::TensorProduct
                     },
                 )?;
-                mesh_bounds = bounds;
 
                 ShadingType::PatchMesh {
-                    patches,
+                    patches: Mesh::new(patches, bounds, unit_components),
                     function,
                     domain: decode.get(4..6)?.try_into().ok()?,
                 }
@@ -412,8 +460,6 @@ impl Shading {
             color_space,
             clip_path: bbox.map(|r| r.to_path(0.1)),
             background,
-            mesh_bounds,
-            unit_components,
         })
     }
 }

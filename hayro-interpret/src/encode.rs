@@ -261,7 +261,6 @@ pub struct EncodedRadialAxialShading {
 /// Encoded triangle-mesh or patch-mesh shading.
 #[derive(Clone, Debug)]
 pub struct EncodedMeshShading {
-    pub(crate) unit_components: bool,
     pub(crate) shading_type: Arc<ShadingType>,
 }
 
@@ -411,7 +410,6 @@ impl EncodedShadingPattern {
             height,
             self.finish(self.background_color.components()),
         );
-        let transform = grid_transform.inverse() * self.base_transform.inverse();
 
         match &self.shading_type {
             EncodedShadingType::FunctionBased(shading) => {
@@ -419,12 +417,12 @@ impl EncodedShadingPattern {
                     &mut canvas,
                     shading.domain,
                     &shading.function,
-                    transform,
+                    grid_transform.inverse() * self.base_transform.inverse(),
                     self,
                 );
             }
             EncodedShadingType::Mesh(shading) => {
-                draw_mesh(&mut canvas, shading, transform, self, &mut Unmetered)
+                self.draw_mesh_texture(&mut canvas, shading, bbox, scale, &mut Unmetered)
                     .expect("unmetered");
             }
             EncodedShadingType::Dummy(_) => {}
@@ -486,13 +484,7 @@ impl EncodedShadingPattern {
                 take(meter, Cost::new(count))?;
                 let function = s.sample_function::<P>(self, count, meter)?;
                 let mut canvas = Canvas::for_rows(width, height, bg);
-                draw_mesh(
-                    &mut canvas,
-                    s,
-                    grid.inverse() * self.base_transform.inverse(),
-                    self,
-                    meter,
-                )?;
+                self.draw_mesh_texture(&mut canvas, s, bbox, scale, meter)?;
                 canvas.emit_rows(bg, meter, |row| {
                     if P::CLASSIFIED && function.is_some() {
                         for pixel in row.iter_mut() {
@@ -514,6 +506,26 @@ impl EncodedShadingPattern {
             }
             Ok((width, height, grid))
         })
+    }
+
+    fn draw_mesh_texture<'a, P: SamplePixel>(
+        &'a self,
+        canvas: &mut Canvas<'a, P>,
+        mesh: &'a EncodedMeshShading,
+        bbox: Rect,
+        scale: f32,
+        meter: &mut dyn Meter,
+    ) -> Result<(), Exhausted> {
+        // Keep the vertex and edge arithmetic independent of the cropped texture's origin.
+        let scale = f64::from(scale);
+        canvas.set_grid_origin(bbox.origin().to_vec2() * scale);
+        draw_mesh(
+            canvas,
+            mesh,
+            Affine::scale(scale) * self.base_transform.inverse(),
+            self,
+            meter,
+        )
     }
 
     /// Sample the requested positions in order. A refused request publishes no samples.
@@ -732,7 +744,6 @@ impl ShadingPattern {
                 base_transform = self.matrix.inverse();
 
                 EncodedShadingType::Mesh(EncodedMeshShading {
-                    unit_components: self.shading.unit_components,
                     shading_type: self.shading.shading_type.clone(),
                 })
             }

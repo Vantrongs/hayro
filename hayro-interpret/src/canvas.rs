@@ -39,6 +39,11 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
         }
     }
 
+    pub(crate) fn set_grid_origin(&mut self, origin: kurbo::Vec2) {
+        self.bounds =
+            Rect::from_origin_size(origin.to_point(), (self.width as f64, self.height as f64));
+    }
+
     pub(crate) fn set_row_shade(&mut self, shading: RowShade<'a>) {
         if let Layout::Rows { shade, .. } = &mut self.layout {
             *shade = shading;
@@ -89,10 +94,12 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
                 let pixels = &mut self.pixels[span.start as usize..span.end as usize];
                 match &shade {
                     RowShade::Rgba => {
-                        rows.paint(span, pixels, &|v: &[f32; 4]| P::evaluated(Some(*v)));
+                        rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 4]| {
+                            P::evaluated(Some(*v))
+                        });
                     }
                     RowShade::Parameter(lut) => {
-                        rows.paint(span, pixels, &|v: &[f32; 1]| {
+                        rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 1]| {
                             P::evaluated(Some(
                                 lut.as_ref().map_or([v[0], 0., 0., 0.], |lut| lut.get(v[0])),
                             ))
@@ -102,19 +109,20 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
                         pattern,
                         num_components,
                     } => match num_components {
-                        1 => rows.paint(span, pixels, &|v: &[f32; 1]| {
+                        1 => rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 1]| {
                             P::evaluated(Some(pattern.convert(v)))
                         }),
-                        2 => rows.paint(span, pixels, &|v: &[f32; 2]| {
+                        2 => rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 2]| {
                             P::evaluated(Some(pattern.convert(v)))
                         }),
-                        3 => rows.paint(span, pixels, &|v: &[f32; 3]| {
+                        3 => rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 3]| {
                             P::evaluated(Some(pattern.convert(v)))
                         }),
-                        4 => rows.paint(span, pixels, &|v: &[f32; 4]| {
+                        4 => rows.paint(self.bounds.origin(), span, pixels, &|v: &[f32; 4]| {
                             P::evaluated(Some(pattern.convert(v)))
                         }),
                         _ => rows.paint(
+                            self.bounds.origin(),
                             span,
                             pixels,
                             &|v: &[f32; crate::function::MAX_COMPONENTS]| {
@@ -168,6 +176,16 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
 
     pub(crate) fn is_visible(&self, points: &[Point]) -> bool {
         bounds(points).overlaps(self.bounds())
+    }
+
+    pub(crate) fn may_contain_samples(&self, area: Rect) -> bool {
+        if let Layout::Points(_) = self.layout {
+            return area.overlaps(self.bounds);
+        }
+        pixel_index(area.x0, self.bounds.x0, self.width)
+            < pixel_index(area.x1, self.bounds.x0, self.width)
+            && pixel_index(area.y0, self.bounds.y0, self.height)
+                < pixel_index(area.y1, self.bounds.y0, self.height)
     }
 
     pub(crate) fn fill_triangle<const N: usize>(
@@ -245,16 +263,16 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
             return Ok(());
         }
 
-        let first_row = pixel_index(top.y, self.height);
-        let end_row = pixel_index(bottom.y, self.height);
+        let first_row = pixel_index(top.y, self.bounds.y0, self.height);
+        let end_row = pixel_index(bottom.y, self.bounds.y0, self.height);
 
         take(meter, Cost::of(end_row - first_row))?;
         let mut plane = None;
         for y in first_row..end_row {
-            let center_y = center(y);
+            let center_y = center(self.bounds.y0, y);
             let range = span(center_y);
-            let start = pixel_index(range.start, self.width);
-            let end = pixel_index(range.end, self.width);
+            let start = pixel_index(range.start, self.bounds.x0, self.width);
+            let end = pixel_index(range.end, self.bounds.x0, self.width);
 
             if start >= end {
                 continue;
@@ -307,6 +325,7 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
                 for span in &rows.spans {
                     let offset = span.y as usize * self.width;
                     rows.paint(
+                        self.bounds.origin(),
                         span,
                         &mut self.pixels[offset + span.start as usize..offset + span.end as usize],
                         shade,
@@ -317,7 +336,7 @@ impl<'a, P: SamplePixel> Canvas<'a, P> {
                 meter.release_bytes(bytes);
             }
             PlaneRow::new(&coefficients, center_y - p0.y).paint(
-                start,
+                self.bounds.x0 + start as f64,
                 p0.x,
                 &mut self.pixels[y * self.width + start..y * self.width + end],
                 shade,
@@ -362,14 +381,15 @@ impl Rows {
 
     fn paint<P, const N: usize>(
         &self,
+        origin: Point,
         span: &Span,
         pixels: &mut [P],
         shade: &impl Fn(&[f32; N]) -> P,
     ) {
         let plane = &self.planes[span.plane as usize];
         let coefficients = &self.data[plane.offset..plane.offset + self.components];
-        PlaneRow::new(coefficients, center(span.y as usize) - plane.p0.y).paint(
-            span.start as usize,
+        PlaneRow::new(coefficients, center(origin.y, span.y as usize) - plane.p0.y).paint(
+            origin.x + f64::from(span.start),
             plane.p0.x,
             pixels,
             shade,
@@ -392,15 +412,9 @@ impl<const N: usize> PlaneRow<N> {
         self.0.map(|[base, dx]| (base + dx * x) as f32)
     }
 
-    fn paint<P>(
-        &self,
-        start: usize,
-        origin: f64,
-        pixels: &mut [P],
-        shade: &impl Fn(&[f32; N]) -> P,
-    ) {
-        for (x, pixel) in (start..).zip(pixels) {
-            *pixel = shade(&self.at(center(x) - origin));
+    fn paint<P>(&self, start: f64, origin: f64, pixels: &mut [P], shade: &impl Fn(&[f32; N]) -> P) {
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = shade(&self.at(center(start, x) - origin));
         }
     }
 }
@@ -433,12 +447,13 @@ impl Sparse {
     }
 }
 
-fn center(index: usize) -> f64 {
-    index as f64 + 0.5
+fn center(origin: f64, index: usize) -> f64 {
+    (origin + index as f64) + 0.5
 }
 
-fn pixel_index(coordinate: f64, len: usize) -> usize {
-    ((coordinate - 0.5).ceil() as usize).min(len)
+fn pixel_index(coordinate: f64, origin: f64, len: usize) -> usize {
+    let index = ((coordinate - origin) as usize).min(len);
+    index + usize::from(index < len && center(origin, index) < coordinate)
 }
 
 fn edge_x(a: Point, b: Point, y: f64) -> f64 {
@@ -457,4 +472,19 @@ pub(crate) fn bounds(points: &[Point]) -> Rect {
         .fold(Rect::from_points(points[0], points[0]), |bounds, point| {
             bounds.union_pt(*point)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_crop_preserves_half_open_seam() {
+        let seam = 4.6_f64;
+        for (origin, index) in [(0.1, 4), (1.1, 3)] {
+            assert_eq!(center(origin, index), seam);
+            assert_eq!(pixel_index(seam, origin, 10), index);
+            assert_eq!(pixel_index(seam.next_up(), origin, 10), index + 1);
+        }
+    }
 }

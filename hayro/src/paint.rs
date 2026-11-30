@@ -132,7 +132,19 @@ impl ShadingPaintCache {
     ) -> Result<ShadingPaint, Exhausted> {
         let mut encoded = pattern.encode_metered(meter)?;
         let EncodedShadingType::RadialAxial(original) = &encoded.shading_type else {
-            return Ok(ShadingPaint::Sampled(encoded, bbox));
+            let area = if let Some(bounds) = pattern.shading.mesh_texture_bounds(pattern.matrix) {
+                let area = mesh_sample_area(bbox, bounds);
+                if area.is_zero_area() {
+                    return Ok(ShadingPaint::Native(
+                        AlphaColor::<Srgb>::TRANSPARENT.into(),
+                        Affine::IDENTITY,
+                    ));
+                }
+                area
+            } else {
+                bbox
+            };
+            return Ok(ShadingPaint::Sampled(encoded, area));
         };
         let mut g = original.clone();
         // Coverage sampling includes the entire pixel footprint at the placement edge.
@@ -223,6 +235,20 @@ impl ShadingPaintCache {
         }
         Ok(ShadingPaint::Sampled(encoded, area))
     }
+}
+
+fn mesh_sample_area(placement: Rect, support: Rect) -> Rect {
+    let area = placement.intersect(support);
+    if area.is_zero_area() {
+        return area;
+    }
+    // Preserve the phase of a caller's fractional texture grid.
+    Rect::new(
+        placement.x0 + (area.x0 - placement.x0).floor(),
+        placement.y0 + (area.y0 - placement.y0).floor(),
+        area.x1,
+        area.y1,
+    )
 }
 
 fn reserve_paint(stops: usize, meter: &mut dyn Meter) -> Result<(), Exhausted> {
@@ -544,8 +570,106 @@ fn lut_resolves(stops: &[SvgGradientStop], tolerance: f32) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../hayro-interpret/tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cropped_mesh_retains_fractional_sample_origin() {
+        use crate::hayro_syntax::Pdf;
+        let mesh = |decode: &str, data: &[u8]| {
+            common::stream(
+                &format!(
+                    "/ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 \
+             /BitsPerFlag 8 /Decode [{decode} 0 1]"
+                ),
+                data,
+            )
+        };
+        let pdf = Pdf::new(common::one_page(
+            100,
+            "/Contents 4 0 R /Resources << /Pattern << /P << /PatternType 2 /Shading 5 0 R >> \
+             /E << /PatternType 2 /Shading 6 0 R >> >> >>",
+            vec![
+                common::stream(
+                    "",
+                    b"/Pattern cs /P scn 0 0 100 100 re f /E scn 0 0 100 100 re f",
+                ),
+                mesh("14 25 29 42", &[0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0]),
+                mesh("0 100 0 100", &[]),
+            ],
+        ))
+        .unwrap();
+        let [mut pattern, mut empty] = common::shadings(&pdf).try_into().unwrap();
+        let placement = Rect::new(-0.25, 0.125, 80., 100.);
+        let mut cache = ShadingPaintCache::default();
+        let select = |cache: &mut ShadingPaintCache, pattern: &ShadingPattern| {
+            cache.select(pattern, placement, &mut Unmetered).unwrap()
+        };
+        let ShadingPaint::Sampled(_, crop) = select(&mut cache, &pattern) else {
+            panic!("expected mesh texture")
+        };
+        assert_eq!(crop, Rect::new(12.75, 27.125, 26., 43.));
+        std::mem::swap(
+            &mut Arc::make_mut(&mut pattern.shading).shading_type,
+            &mut Arc::make_mut(&mut empty.shading).shading_type,
+        );
+        assert!(
+            matches!(select(&mut cache, &empty), ShadingPaint::Sampled(_, area) if area == crop)
+        );
+        assert!(
+            matches!(select(&mut cache, &pattern), ShadingPaint::Native(PaintType::Solid(color), _) if color == AlphaColor::<Srgb>::TRANSPARENT)
+        );
+    }
+
+    #[test]
+    fn narrow_tensor_patch_on_fractional_texture_grid() {
+        let data = [
+            0, // A new tensor patch, followed by its boundary and interior control points.
+            0, 0, 0, 85, 0, 170, 0, 255, 85, 255, 170, 255, 255, 255, 255, 170, 255, 85, 255, 0,
+            170, 0, 85, 0, 85, 85, 85, 170, 170, 170, 170, 85, 0, 0, 0, 0,
+        ];
+        let pdf = crate::hayro_syntax::Pdf::new(common::one_page(
+            20,
+            "/Contents 4 0 R /Resources << /Pattern << /P << /PatternType 2 /Shading 5 0 R >> >> >>",
+            vec![
+                common::stream("", b"/Pattern cs /P scn 0 0 20 20 re f"),
+                common::stream(
+                    "/ShadingType 7 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [10.5625 10.6875 10.5625 10.6875 0 1]",
+                    &data,
+                ),
+            ],
+        )).unwrap();
+        let [pattern] = common::shadings(&pdf).try_into().unwrap();
+        let placement = Rect::new(0.125, 0.125, 20., 20.);
+        let ShadingPaint::Sampled(encoded, crop) = ShadingPaintCache::default()
+            .select(&pattern, placement, &mut Unmetered)
+            .unwrap()
+        else {
+            panic!("expected a sampled mesh");
+        };
+        let point = kurbo::Point::new(10.625, 10.625);
+        let mut reference = Vec::new();
+        encoded
+            .sample_points_metered(&[point], &mut Unmetered, |p| reference.push(p))
+            .unwrap();
+        assert_eq!(reference, [[0., 0., 0., 1.]]);
+        for area in [placement, crop] {
+            let mut dense = Vec::new();
+            let (width, _, grid) = encoded.sample_texture(area, 1., |p| dense.push(p));
+            let offset = grid.inverse() * point;
+            let index = offset.y as usize * width as usize + offset.x as usize;
+            let mut rows = Vec::new();
+            encoded
+                .sample_texture_metered(area, 1., &mut Unmetered, |row| rows.extend_from_slice(row))
+                .unwrap();
+            assert_eq!(dense[index], reference[0]);
+            assert_eq!(rows[index], reference[0]);
+        }
+    }
 
     #[test]
     fn folded_strip_samples_pixel_centers_and_pads_both_ends() {

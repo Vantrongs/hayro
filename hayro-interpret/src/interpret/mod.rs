@@ -670,10 +670,8 @@ pub fn interpret<'a>(
                     shading.background = None;
 
                     let mut bbox = context.bbox();
-                    if let Some(bounds) = shading.mesh_bounds {
-                        // Snapped outwards so the sampled texture stays aligned with device pixels.
-                        let bounds = context.ctm().transform_rect_bbox(bounds);
-                        bbox = bbox.intersect(bounds.expand().inflate(1.0, 1.0));
+                    if let Some(bounds) = shading.mesh_texture_bounds(context.ctm()) {
+                        bbox = bbox.intersect(bounds);
                     }
 
                     context.save_state();

@@ -18,7 +18,6 @@ const COMPONENT_TOLERANCE: f64 = 1. / 32768.;
 struct Target<'a, 'b, P> {
     canvas: &'a mut Canvas<'b, P>,
     meter: &'a mut dyn Meter,
-    pixel_centers: bool,
     vertex_cost: Cost,
 }
 
@@ -30,17 +29,21 @@ pub(crate) fn draw_mesh<'a, P: SamplePixel>(
     meter: &mut dyn Meter,
 ) -> Result<(), Exhausted> {
     let n = usize::from(pattern.color_space.num_components());
-    let linear = mesh.unit_components
-        && pattern.color_space.is_device_gray_or_rgb()
-        && pattern.transfer_function.is_none();
-    let (pieces, function, domain) = match mesh.shading_type.as_ref() {
+    let direct_rgb =
+        pattern.color_space.is_device_gray_or_rgb() && pattern.transfer_function.is_none();
+    let (pieces, function, domain, linear) = match mesh.shading_type.as_ref() {
         ShadingType::TriangleMesh {
             triangles,
             function,
             domain,
         } => {
             take(meter, Cost::of(triangles.len()).times(6))?;
-            (Pieces::Triangles(triangles), function, domain)
+            (
+                Pieces::Triangles(triangles),
+                function,
+                domain,
+                triangles.unit_components && direct_rgb,
+            )
         }
         ShadingType::PatchMesh {
             patches,
@@ -53,6 +56,7 @@ pub(crate) fn draw_mesh<'a, P: SamplePixel>(
             } else {
                 pattern.color_space.component_ranges()
             };
+            let linear = patches.unit_components && direct_rgb;
             let depths = mesh_depths(
                 patches,
                 transform,
@@ -61,12 +65,11 @@ pub(crate) fn draw_mesh<'a, P: SamplePixel>(
                 linear && function.is_none(),
                 meter,
             )?;
-            (Pieces::Patches(patches, depths), function, domain)
+            (Pieces::Patches(patches, depths), function, domain, linear)
         }
         _ => return Ok(()),
     };
     let mut target = Target {
-        pixel_centers: canvas.width > 0,
         canvas,
         meter,
         vertex_cost: Cost::of(n + 4),
@@ -683,11 +686,7 @@ fn draw_patch_strip<P: SamplePixel>(
     } else {
         bounds(&top).union(bounds(&bottom))
     };
-    if !area.overlaps(target.canvas.bounds())
-        || (target.pixel_centers
-            && ((area.y0 - 0.5).ceil() >= (area.y1 - 0.5).ceil()
-                || (area.x0 - 0.5).ceil() >= (area.x1 - 0.5).ceil()))
-    {
+    if !target.canvas.may_contain_samples(area) {
         return Ok(());
     }
     if width == 1 {
@@ -755,7 +754,6 @@ mod tests {
                     canvas: &mut canvas,
                     meter: &mut Unmetered,
                     vertex_cost: Cost::new(1),
-                    pixel_centers: true,
                 };
                 draw_patch(&mut target, &patch, depth, &Gray).unwrap();
                 canvas.pixels
@@ -810,7 +808,6 @@ mod tests {
             canvas: &mut canvas,
             meter: &mut Unmetered,
             vertex_cost: Cost::new(1),
-            pixel_centers: true,
         };
         Pieces::Patches(&patches, depths)
             .draw(&mut target, Affine::IDENTITY, &Gray)

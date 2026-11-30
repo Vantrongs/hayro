@@ -153,34 +153,6 @@ fn a_transfer_function_changes_a_shading_key() {
     assert_eq!(plain, reset, "after /TR /Identity");
 }
 
-/// The cache key of each shading painted, and whether it paints a background.
-#[derive(Default)]
-struct ShadingKeys(Vec<(u128, bool)>);
-
-impl<'a> Device<'a> for ShadingKeys {
-    fn draw_path(&mut self, _: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
-        if let Paint::Pattern(p) = &props.paint
-            && let Pattern::Shading(s) = p.as_ref()
-        {
-            self.0.push((s.cache_key(), s.shading.background.is_some()));
-        }
-    }
-    fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(
-        &mut self,
-        _: f32,
-        _: Option<SoftMask<'a>>,
-        _: BlendMode,
-        _: bool,
-        _: bool,
-    ) {
-    }
-    fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
-    fn pop_transparency_group(&mut self) {}
-}
-
 /// `sh` paints a shading without its background, a shading pattern of the same
 /// shading with it: their keys differ, so a cache keyed by them holds both, in
 /// either order. A renderer caching by key painted whichever came first for both.
@@ -207,9 +179,10 @@ fn a_shading_painted_by_sh_has_another_key_than_its_pattern() {
             ],
         );
         let pdf = Pdf::new(file).expect("valid pdf");
-        let mut rec = ShadingKeys::default();
-        common::interpret_first_page(&pdf, InterpreterSettings::default(), &mut rec);
-        rec.0
+        common::shadings(&pdf)
+            .iter()
+            .map(|s| (s.cache_key(), s.shading.background.is_some()))
+            .collect::<Vec<_>>()
     };
     let fill = "/Pattern cs /P scn 0 0 100 100 re f";
     for content in [format!("/A sh {fill}"), format!("{fill} /A sh")] {
