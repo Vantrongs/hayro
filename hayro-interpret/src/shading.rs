@@ -238,7 +238,11 @@ pub struct Mesh<T> {
 }
 
 impl<T> Mesh<T> {
-    fn new(elements: Vec<T>, bounds: Option<kurbo::Rect>, unit_components: bool) -> Self {
+    pub(crate) fn new(
+        elements: Vec<T>,
+        bounds: Option<kurbo::Rect>,
+        unit_components: bool,
+    ) -> Self {
         let bounds = if elements.is_empty() {
             kurbo::Rect::ZERO
         } else {

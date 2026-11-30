@@ -754,18 +754,22 @@ mod tests {
     ) -> Vec<crate::encode::ShadingSample> {
         use crate::color::{AlphaColor, ColorSpace};
         use crate::encode::EncodedShadingType;
+        let bounds = patches
+            .iter()
+            .flat_map(|p| p.control_points.iter())
+            .map(|row| bounds(row))
+            .reduce(Rect::union);
         let pattern = EncodedShadingPattern {
             base_transform: Affine::IDENTITY,
             color_space: ColorSpace::device_gray(),
             background_color: AlphaColor::TRANSPARENT,
             shading_type: EncodedShadingType::Mesh(EncodedMeshShading {
                 shading_type: ShadingType::PatchMesh {
-                    patches,
+                    patches: crate::shading::Mesh::new(patches, bounds, true),
                     domain: [0., 1.],
                     function: None,
                 }
                 .into(),
-                unit_components: true,
             }),
             opacity: 1.,
             transfer_function: None,
