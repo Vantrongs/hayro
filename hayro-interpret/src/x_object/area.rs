@@ -124,6 +124,8 @@ pub(crate) struct Area {
     coverage: Vec<u64>,
 }
 
+const SUFFIX_BLOCK_TEXELS: usize = 16;
+
 impl Area {
     pub(super) fn scratch_bytes(
         size: (u32, u32),
@@ -224,6 +226,15 @@ impl Area {
             self.bin_row += 1;
             return;
         }
+        let c = self.channels;
+        let (row, tail) = if row.len() >= SUFFIX_BLOCK_TEXELS * c
+            && (row.len() / c == self.cols.len() || row.ends_with(tail) && !tail.is_empty())
+        {
+            constant_suffix(row, c)
+        } else {
+            (row, tail)
+        };
+        let row_elements = self.cols.len() * c;
         for i in self.y.bins(k) {
             // Bins before the window are not kept; the row reaches at most the bin
             // after the current one.
@@ -236,9 +247,23 @@ impl Area {
             match &mut self.acc {
                 // `w` is at most `y.n`.
                 Acc::Narrow(acc) => {
-                    accumulate(&mut acc[slot], row, tail, &self.suffix[slot], w as u32);
+                    accumulate(
+                        &mut acc[slot],
+                        row,
+                        tail,
+                        &self.suffix[slot],
+                        w as u32,
+                        row_elements,
+                    );
                 }
-                Acc::Wide(acc) => accumulate(&mut acc[slot], row, tail, &self.suffix[slot], w),
+                Acc::Wide(acc) => accumulate(
+                    &mut acc[slot],
+                    row,
+                    tail,
+                    &self.suffix[slot],
+                    w,
+                    row_elements,
+                ),
             }
             for (sum, &byte) in self.suffix[slot].iter_mut().zip(tail) {
                 *sum += w * u64::from(byte);
@@ -356,13 +381,43 @@ enum Acc {
     Wide([Vec<u64>; 2]),
 }
 
+fn constant_suffix(row: &[u8], c: usize) -> (&[u8], &[u8]) {
+    let tail = &row[row.len() - c..];
+    let block = SUFFIX_BLOCK_TEXELS * c;
+    let last = &row[row.len() - block..];
+    // Equality one texel apart proves that every whole texel in the block repeats.
+    if last[..block - c] != last[c..] {
+        return (row, tail);
+    }
+    let mut end = row.len() - block;
+    while end >= block && row[end - block..end] == row[end - block + c..end + c] {
+        end -= block;
+    }
+    while end >= c && &row[end - c..end] == tail {
+        end -= c;
+    }
+    (&row[..end], tail)
+}
+
 /// Adds `row`, weighted by `w`, to `acc`.
 #[inline]
-fn accumulate<A>(acc: &mut Vec<A>, row: &[u8], tail: &[u8], prior_tail: &[u64], w: A)
-where
+fn accumulate<A>(
+    acc: &mut Vec<A>,
+    row: &[u8],
+    tail: &[u8],
+    prior_tail: &[u64],
+    w: A,
+    row_elements: usize,
+) where
     A: Copy + From<u8> + TryFrom<u64> + core::ops::Mul<Output = A> + core::ops::AddAssign,
 {
     if acc.len() < row.len() {
+        if row.len() > acc.capacity() {
+            let capacity = row
+                .len()
+                .max(acc.capacity().saturating_mul(2).min(row_elements));
+            acc.reserve_exact(capacity - acc.len());
+        }
         if prior_tail.iter().all(|&v| v == 0) {
             acc.resize(row.len(), A::from(0));
         } else {
@@ -396,28 +451,47 @@ fn reduce<A: Copy + Into<u64>>(
 ) {
     let stored = acc.len() / c;
     if spans.last().is_some_and(|s| s.last >= stored) {
-        let denominator = u128::from(x.n) * u128::from(y.n);
-        for span in spans {
+        let dense = spans.partition_point(|s| s.last < stored);
+        reduce_dense(acc, &spans[..dense], c, x, y, out);
+        let mut rest = &spans[dense..];
+        if rest[0].first < stored {
+            let span = rest[0];
+            let denominator = u128::from(x.n) * u128::from(y.n);
+            let covered = span.first_weight + (stored - span.first - 1) as u64 * x.g;
             for ch in 0..c {
-                let mut sum = 0_u128;
-                let mut covered = 0;
-                for i in span.first..(span.last + 1).min(stored) {
-                    let weight = if i == span.first {
-                        span.first_weight
-                    } else if i == span.last {
-                        span.last_weight
-                    } else {
-                        x.g
-                    };
-                    covered += weight;
-                    sum += u128::from(weight) * u128::from(acc[i * c + ch].into());
+                let mut sum =
+                    u128::from(span.first_weight) * u128::from(acc[span.first * c + ch].into());
+                for i in span.first + 1..stored {
+                    sum += u128::from(x.g) * u128::from(acc[i * c + ch].into());
                 }
                 sum += u128::from(x.n - covered) * u128::from(tail[ch]);
                 out.push(((sum + denominator / 2) / denominator) as u8);
             }
+            rest = &rest[1..];
+        }
+        if !rest.is_empty() {
+            // Every remaining bin has the same vertical sums and full horizontal weight.
+            let start = out.len();
+            out.extend(tail.iter().map(|&s| div_round(s, y.n)));
+            let end = start + rest.len() * c;
+            while out.len() < end {
+                let n = (out.len() - start).min(end - out.len());
+                out.extend_from_within(start..start + n);
+            }
         }
         return;
     }
+    reduce_dense(acc, spans, c, x, y, out);
+}
+
+fn reduce_dense<A: Copy + Into<u64>>(
+    acc: &[A],
+    spans: &[Span],
+    c: usize,
+    x: Axis,
+    y: Axis,
+    out: &mut Vec<u8>,
+) {
     if x.is_identity() {
         // `x.n` is 1: each sum is over one column.
         let d = Rounding::new(y.n);
@@ -624,6 +698,68 @@ mod tests {
             }
             for s in ss {
                 assert_eq!(r.round(s), div_round(s, d), "{s} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn white_margin_only_accumulates_the_varying_prefix() {
+        let size = (127, 5);
+        let grid = (41, 3);
+        for c in 1..=4 {
+            let mut area = Area::new(size, grid, [0, 0, 41, 3], c);
+            let mut src = Vec::new();
+            for y in 0..5 {
+                let prefix = 3 + y;
+                let mut row = vec![255; 127 * c];
+                row[prefix * c - 1] = y as u8;
+                if y % 2 == 1 {
+                    for texel in row[prefix * c..].chunks_exact_mut(c) {
+                        texel[c - 1] = 126;
+                    }
+                }
+                area.push(&row);
+                if y == 0 {
+                    let Acc::Narrow(acc) = &area.acc else {
+                        unreachable!()
+                    };
+                    assert_eq!(acc[0].len(), prefix * c);
+                }
+                src.extend(row);
+            }
+            assert_eq!(area.finish().0, reference(&src, size, c, grid));
+        }
+    }
+
+    #[test]
+    fn growing_prefixes_stay_within_the_accumulator_budget() {
+        let width = 65_536;
+        let channels = 4;
+        let elements = width * channels;
+        for height in [4, u32::MAX] {
+            let size = (width as u32, height);
+            let grid = (1, 1);
+            let mut area = Area::new(size, grid, [0, 0, 1, 1], channels);
+            let scratch = |columns| Area::scratch_bytes(size, grid, columns, 1, 1, channels);
+            let budget = scratch(width) - scratch(0);
+            let mut row = vec![255; elements];
+            for prefix in [61_440, 61_441, width] {
+                for (i, texel) in row[..prefix * channels]
+                    .chunks_exact_mut(channels)
+                    .enumerate()
+                {
+                    texel[channels - 1] = (i % 251) as u8;
+                }
+                area.push(&row);
+                let (capacity, sample_size) = match &area.acc {
+                    Acc::Narrow(acc) => (acc[0].capacity(), size_of::<u32>()),
+                    Acc::Wide(acc) => (acc[0].capacity(), size_of::<u64>()),
+                };
+                assert_eq!(budget, 2 * elements * sample_size);
+                assert!(
+                    capacity <= elements,
+                    "{prefix} texels: {capacity} > {elements}"
+                );
             }
         }
     }
