@@ -437,3 +437,192 @@ fn captured_stream_replays_after_document_drop_without_reading_an_indirect_body(
     }
     assert_eq!(BODIES_READ.get(), 0);
 }
+
+#[cfg(feature = "images")]
+#[test]
+fn finite_jpeg_rows_cover_both_target_axes() {
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor,
+        colorspace::ColorSpace,
+        options::{DecoderOptions, JpegScale},
+    };
+    let progressive = include_bytes!("fixtures/progressive-65x67.jpg").as_slice();
+    let sequential = include_bytes!("fixtures/sequential-65x65.jpg").as_slice();
+    for (data, height) in [
+        (progressive, 67_u32),
+        (&progressive[..progressive.len() - 2], 67),
+        (sequential, 65),
+    ] {
+        let pdf = stream_file("/Filter /DCTDecode", data);
+        let object = object_3(&pdf);
+        let mut params = hayro_syntax::object::stream::ImageDecodeParams {
+            width: 65,
+            height,
+            num_components: Some(3),
+            ..Default::default()
+        };
+        for scale in [
+            JpegScale::Full,
+            JpegScale::Half,
+            JpegScale::Quarter,
+            JpegScale::Eighth,
+        ] {
+            let denominator = scale.denominator() as u32;
+            let (w, h) = (65_u32.div_ceil(denominator), height.div_ceil(denominator));
+            for target in [(1, h), (w, 1)] {
+                params.target_dimension = Some(target);
+                let mut rows = object
+                    .jpeg_rows_with_budget(&params, None, &|_| true)
+                    .unwrap();
+                assert_eq!(rows.coded_dimensions(), (65, height));
+                let meta = rows.metadata();
+                assert_eq!((meta.width, meta.height), (w, h));
+                assert_eq!(rows.stride(), w as usize * 3);
+                let mut buf = vec![0; rows.stride() * 7];
+                let reference = if height == 67 {
+                    progressive
+                } else {
+                    sequential
+                };
+                let options = DecoderOptions::default()
+                    .jpeg_set_scale(scale)
+                    .jpeg_set_out_colorspace(ColorSpace::RGB);
+                let expected =
+                    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(reference), options)
+                        .decode()
+                        .unwrap();
+                let mut count = 0;
+                while count < h {
+                    let read = rows.read(&mut buf).unwrap();
+                    assert!(read > 0);
+                    let offset = count as usize * rows.stride();
+                    let len = read * rows.stride();
+                    assert_eq!(&buf[..len], &expected[offset..offset + len]);
+                    count += read as u32;
+                }
+                assert_eq!(count, h);
+                assert_eq!(rows.read(&mut buf), Some(0));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "images")]
+#[test]
+fn jpeg_prefix_and_dimension_repair_own_one_compressed_input() {
+    let mut jpeg = include_bytes!("fixtures/progressive-65x67.jpg").to_vec();
+    let sof = jpeg.windows(2).position(|m| m == [0xff, 0xc2]).unwrap();
+    jpeg[sof + 5..sof + 7].copy_from_slice(&u16::MAX.to_be_bytes());
+    let hex = ascii_hex(&jpeg, &mut Rng(123));
+    let doc = stream_file("/Filter [/ASCIIHexDecode /DCTDecode]", &hex);
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width: 65,
+        height: 67,
+        target_dimension: Some((9, 9)),
+        num_components: Some(3),
+        ..Default::default()
+    };
+    let object = object_3(&doc);
+    assert!(matches!(
+        object.jpeg_rows_with_budget(&params, None, &|bytes| bytes < jpeg.len()),
+        Err(DecodeFailure::Budget)
+    ));
+    let rows = object
+        .jpeg_rows_with_budget(&params, None, &|_| true)
+        .unwrap();
+    assert_eq!(rows.coded_dimensions(), (65, 67));
+    assert_eq!(rows.stride(), 27);
+    assert!(rows.owned_input_bytes() >= jpeg.len());
+    assert!(rows.retained_bytes() > rows.owned_input_bytes());
+}
+
+#[cfg(feature = "images")]
+#[test]
+fn jpeg_metadata_is_charged_to_the_row_decoder() {
+    let source = include_bytes!("fixtures/progressive-65x67.jpg");
+    let payload = 32 * 1024;
+    let mut extended = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+    extended.extend_from_slice(b"0123456789ABCDEF0123456789ABCDEF");
+    extended.extend_from_slice(&(payload as u32).to_be_bytes());
+    extended.extend_from_slice(&0_u32.to_be_bytes());
+    for prefix in [b"Exif\0\0".as_slice(), extended.as_slice()] {
+        let mut jpeg = source[..2].to_vec();
+        jpeg.extend_from_slice(&[0xff, 0xe1]);
+        jpeg.extend_from_slice(&((payload + prefix.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(prefix);
+        jpeg.resize(jpeg.len() + payload, 0);
+        jpeg.extend_from_slice(&source[2..]);
+        let params = hayro_syntax::object::stream::ImageDecodeParams {
+            width: 65,
+            height: 67,
+            ..Default::default()
+        };
+        let plain = stream_file("/Filter /DCTDecode", source);
+        let base = object_3(&plain)
+            .jpeg_rows(&params, None)
+            .unwrap()
+            .retained_bytes();
+        let pdf = stream_file("/Filter /DCTDecode", &jpeg);
+        let object = object_3(&pdf);
+        assert!(matches!(
+            object.jpeg_rows_with_budget(&params, None, &|n| n < base + payload),
+            Err(DecodeFailure::Budget)
+        ));
+        assert!(object.jpeg_rows(&params, None).unwrap().retained_bytes() >= base + payload);
+    }
+}
+
+#[cfg(feature = "images")]
+#[test]
+fn jpeg_prefix_budget_charges_buffered_fax_input_before_decode() {
+    let source = vec![0; 256 * 1024];
+    let pdf = stream_file("/Filter [/CCITTFaxDecode /DCTDecode]", &source);
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width: 65,
+        height: 67,
+        ..Default::default()
+    };
+    let (result, used) = allocations::measure(|| {
+        object_3(&pdf).jpeg_rows_with_budget(&params, None, &|n| n <= 64 * 1024)
+    });
+    assert!(matches!(result, Err(DecodeFailure::Budget)));
+    assert!(used.largest <= 64 * 1024);
+}
+
+#[test]
+fn empty_lzw_chain_preserves_its_workspace_bound() {
+    let doc = stream_file(
+        &format!("/Filter [{}]", vec!["/LZWDecode"; 512].join(" ")),
+        &[],
+    );
+    let stream = object_3(&doc);
+    let mut reader = stream.decoded_reader(None).unwrap();
+    let before = reader.working_bytes();
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    assert_eq!(reader.working_bytes(), before);
+    assert!(stream.decoded_data().unwrap().is_empty());
+}
+
+#[cfg(feature = "images")]
+#[test]
+fn jpeg_preflight_preserves_cancellation() {
+    let doc = stream_file(
+        "/Filter /DCTDecode",
+        include_bytes!("fixtures/progressive-65x67.jpg"),
+    );
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width: 65,
+        height: 67,
+        ..Default::default()
+    };
+    assert!(matches!(
+        object_3(&doc).jpeg_rows_with_budget(
+            &params,
+            Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true
+            ))),
+            &|_| true
+        ),
+        Err(DecodeFailure::Cancelled)
+    ));
+}

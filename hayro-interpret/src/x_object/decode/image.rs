@@ -79,8 +79,17 @@ impl DecodedImage {
 pub(crate) fn decode_image(
     obj: &Samples<impl Source>,
     target_dimension: Option<(u32, u32)>,
+    prepared: &super::CodecInput<'_>,
+    mask_input: &super::CodecInput<'_>,
 ) -> Option<DecodedImage> {
-    ImageDecoder::new(obj, target_dimension)?.decode()
+    let ctx = decode_context(obj, target_dimension, prepared)?;
+    ImageDecoder {
+        obj,
+        ctx,
+        target_dimension,
+        mask_input,
+    }
+    .decode()
 }
 
 pub(crate) fn convert_band(
@@ -110,6 +119,7 @@ pub(crate) fn convert_band(
         obj,
         ctx,
         target_dimension: None,
+        mask_input: &super::CodecInput::Stream,
     };
     let alpha = decoder.decode_color_key_mask();
     let (data, c) = match decoder.decode_image()? {
@@ -128,20 +138,11 @@ pub(crate) fn convert_band(
 struct ImageDecoder<'a, S> {
     obj: &'a Samples<S>,
     ctx: DecodeContext<'a>,
+    mask_input: &'a super::CodecInput<'a>,
     target_dimension: Option<(u32, u32)>,
 }
 
 impl<'a, S: Source> ImageDecoder<'a, S> {
-    fn new(obj: &'a Samples<S>, target_dimension: Option<(u32, u32)>) -> Option<Self> {
-        let ctx = decode_context(obj, target_dimension)?;
-
-        Some(Self {
-            obj,
-            ctx,
-            target_dimension,
-        })
-    }
-
     fn decode(mut self) -> Option<DecodedImage> {
         let tail = super::Tail::of(&self.ctx, self.obj)?;
         let key = self.decode_color_key_mask();
@@ -323,7 +324,11 @@ impl<'a, S: Source> ImageDecoder<'a, S> {
             }))
             // `SMask` takes precedence over `Mask`.
         } else if self.obj.has_mask_stream {
-            decode_mask(self.obj.mask.as_deref()?, self.target_dimension)
+            decode_mask(
+                self.obj.mask.as_deref()?,
+                self.target_dimension,
+                self.mask_input,
+            )
         } else {
             key.map(DecodedMask::dense)
         }
@@ -343,7 +348,11 @@ impl<'a, S: Source> ImageDecoder<'a, S> {
         let mut matte_rgb = [0_u8; 3];
         self.ctx.color_space.convert_values(matte, &mut matte_rgb);
 
-        let alpha = decode_mask(self.obj.mask.as_deref()?, self.target_dimension)?;
+        let alpha = decode_mask(
+            self.obj.mask.as_deref()?,
+            self.target_dimension,
+            self.mask_input,
+        )?;
 
         Some((alpha, matte_rgb))
     }

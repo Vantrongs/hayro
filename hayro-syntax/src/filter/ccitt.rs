@@ -1,10 +1,13 @@
 use crate::object::dict::keys::{
     BLACK_IS_1, COLUMNS, D, DECODE, ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, K, MASK, ROWS,
 };
+use crate::object::stream::DecodeFailure;
 use crate::object::stream::{FilterResult, ImageColorSpace, ImageData, ImageDecodeParams};
 use crate::object::{Array, Dict};
+use crate::sync::CancelArc;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
 
 pub(crate) fn decode(
@@ -28,6 +31,7 @@ pub(crate) fn can_expand(dict: &Dict<'_>) -> bool {
 
 pub(crate) struct Fax {
     settings: DecodeSettings,
+    cancel: Option<CancelArc<AtomicBool>>,
     white: u8,
 }
 
@@ -35,7 +39,7 @@ impl Fax {
     pub(crate) fn new(
         params: &Dict<'_>,
         height: u32,
-        cancel: Option<crate::sync::CancelArc<core::sync::atomic::AtomicBool>>,
+        cancel: Option<CancelArc<AtomicBool>>,
     ) -> Self {
         let k = params.get::<i32>(K).unwrap_or(0);
 
@@ -61,11 +65,7 @@ impl Fax {
                 EncodingMode::Group3_2D
             },
             strict: false,
-            cancel: cancel.map(|flag| {
-                hayro_ccitt::CancelHandle::new(move || {
-                    flag.load(core::sync::atomic::Ordering::Relaxed)
-                })
-            }),
+            cancel: None,
         };
         let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
             0x00
@@ -73,10 +73,31 @@ impl Fax {
             0xFF
         };
 
-        Self { settings, white }
+        Self {
+            settings,
+            white,
+            cancel,
+        }
     }
 
     pub(crate) fn decode(&self, data: &[u8], format: FaxRows) -> Option<FilterResult<'static>> {
+        self.decode_with_budget(data, format, None).ok()
+    }
+
+    pub(crate) fn decode_with_budget(
+        &self,
+        data: &[u8],
+        format: FaxRows,
+        fits: Option<&dyn Fn(usize) -> bool>,
+    ) -> Result<FilterResult<'static>, DecodeFailure> {
+        let mut settings = self.settings.clone();
+        let denied = fits.map(|_| CancelArc::new(AtomicBool::new(false)));
+        if denied.is_some() || self.cancel.is_some() {
+            let flags = [denied.clone(), self.cancel.clone()];
+            settings.cancel = Some(hayro_ccitt::CancelHandle::new(move || {
+                flags.iter().flatten().any(|f| f.load(Ordering::Relaxed))
+            }));
+        }
         let (columns, rows, white) = (self.settings.columns, self.settings.rows, self.white);
         let luma = matches!(format, FaxRows::Luma8);
         let stride = if luma {
@@ -92,21 +113,29 @@ impl Fax {
             output: Vec::new(),
             hint: stride.checked_mul(rows as usize),
             decoded_rows: 0,
+            constrained: false,
+            budget: fits.zip(denied.as_deref()),
         };
-        let result = hayro_ccitt::decode(data, &mut decoder, &self.settings);
-
-        // Lenient: return partial output if at least one row decoded (0001763.pdf).
-        if self
-            .settings
-            .cancel
+        let result = hayro_ccitt::decode(data, &mut decoder, &settings);
+        if denied
             .as_ref()
-            .is_some_and(|c| c.is_cancelled())
-            || result.is_err() && decoder.decoded_rows == 0
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            return None;
+            return Err(DecodeFailure::Budget);
         }
 
-        Some(FilterResult {
+        // Lenient: return partial output if at least one row decoded (0001763.pdf).
+        if settings.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(DecodeFailure::Cancelled);
+        }
+        if result.is_err() && decoder.decoded_rows == 0 {
+            return Err(DecodeFailure::ImageDecode);
+        }
+
+        if decoder.constrained {
+            decoder.output.shrink_to_fit();
+        }
+        Ok(FilterResult {
             data: Cow::Owned(decoder.output),
             image_data: Some(ImageData {
                 alpha: None,
@@ -129,7 +158,9 @@ pub(crate) enum FaxRows {
     Luma8,
 }
 
-struct RowDecoder {
+struct RowDecoder<'a> {
+    constrained: bool,
+    budget: Option<(&'a dyn Fn(usize) -> bool, &'a AtomicBool)>,
     format: FaxRows,
     columns: u32,
     white: u8,
@@ -139,9 +170,21 @@ struct RowDecoder {
     decoded_rows: u32,
 }
 
-impl Decoder for RowDecoder {
+impl Decoder for RowDecoder<'_> {
     fn push_row(&mut self, changes: &[u32]) {
         let offset = self.output.len();
+        if let Some((fits, denied)) = self.budget {
+            match super::reserve_with_budget(&mut self.output, self.stride, fits) {
+                Ok(limited) => self.constrained |= limited,
+                Err(_) => {
+                    denied.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            if self.hint.is_some_and(|n| !fits(n)) {
+                self.hint = None;
+            }
+        }
         self.output.resize(offset + self.stride, self.white);
         let row = &mut self.output[offset..];
         let spans = black_spans(changes, self.columns);

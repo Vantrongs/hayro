@@ -112,16 +112,31 @@ fn extraction_callbacks_return_only_stored_rows() {
 }
 
 fn asset(dict: &str, data: &[u8]) -> hayro_interpret::ImageAsset {
+    image_asset(dict, data, None)
+}
+
+fn image_asset(
+    dict: &str,
+    data: &[u8],
+    mask: Option<(&str, &[u8])>,
+) -> hayro_interpret::ImageAsset {
+    let mut objects = vec![
+        common::stream("", b"/I Do"),
+        common::stream(
+            &format!("/Subtype /Image /ColorSpace /DeviceGray {dict}"),
+            data,
+        ),
+    ];
+    if let Some((dict, data)) = mask {
+        objects.push(common::stream(
+            &format!("/Subtype /Image /ColorSpace /DeviceGray {dict}"),
+            data,
+        ));
+    }
     let pdf = Pdf::new(common::one_page(
         32,
         "/Contents 4 0 R /Resources << /XObject << /I 5 0 R >> >>",
-        vec![
-            common::stream("", b"/I Do"),
-            common::stream(
-                &format!("/Subtype /Image /ColorSpace /DeviceGray {dict}"),
-                data,
-            ),
-        ],
+        objects,
     ))
     .unwrap();
     let mut asset = None;
@@ -139,14 +154,8 @@ fn asset(dict: &str, data: &[u8]) -> hayro_interpret::ImageAsset {
 
 #[test]
 fn whole_codecs_check_working_planes_before_allocation() {
-    let jpeg = include_bytes!("fixtures/progressive-gray.jpg");
     let jpx = include_bytes!("../../hayro-jpeg2000/tests/streams/codestream_levels_8.j2k");
     for (dict, data, min) in [
-        (
-            "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode",
-            jpeg.as_slice(),
-            512 * 512 * 3,
-        ),
         (
             "/Width 128 /Height 96 /BPC 8 /Filter /JPXDecode",
             jpx.as_slice(),
@@ -248,4 +257,185 @@ fn scratch_covers_a_backward_read_after_failed_spill() {
         assert!(region.rows_decoded > 0);
         assert!(used.peak <= scratch, "{y}: {used:?} > {scratch}");
     }
+}
+
+#[test]
+fn progressive_budget_denial_does_not_retry_whole_frame() {
+    let image = asset(
+        "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode",
+        include_bytes!("fixtures/progressive-gray.jpg"),
+    );
+    assert!(
+        image
+            .open_with_budget(None, |bytes| bytes < 512 * 512 * 3)
+            .unwrap()
+            .is_streamed()
+    );
+    let refused = std::cell::Cell::new(false);
+    let header = std::cell::OnceCell::new();
+    let (result, used) = allocations::measure(|| {
+        image.open_with_budget(None, |bytes| {
+            assert!(!refused.get());
+            refused.set(bytes > *header.get_or_init(|| bytes));
+            !refused.get()
+        })
+    });
+    assert!(matches!(result, Err(hayro_interpret::RequestError::Budget)));
+    assert!(used.largest < 512 * 512);
+}
+
+#[test]
+fn large_progressive_image_reaches_the_final_row_with_a_strip_budget() {
+    let image = asset(
+        "/Width 6000 /Height 6000 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        include_bytes!("fixtures/progressive-6000x6000.jpg"),
+    );
+    for size in [750, 6000] {
+        let grid = (size, size);
+        for budget in [16 << 20, 256 << 20] {
+            let (region, used) = allocations::measure(|| {
+                let mut source = image
+                    .open_with_budget(Some(grid), |bytes| bytes <= budget)
+                    .unwrap();
+                assert!(source.is_streamed());
+                assert_eq!(
+                    (source.layout().image.width, source.layout().image.height),
+                    grid
+                );
+                let result = source
+                    .request(&ImageRequest {
+                        plane: Plane::Image,
+                        grid,
+                        window: [0, size - 1, size, size],
+                        cancel: None,
+                    })
+                    .unwrap();
+                assert!(source.checkpoint_bytes() <= budget);
+                result
+            });
+            assert!(used.peak <= budget, "{size}: {used:?}");
+            assert_eq!(region.rows_decoded, size);
+            assert_eq!(region.data, vec![127; size as usize * 3]);
+        }
+    }
+}
+
+#[test]
+fn scaled_progressive_crop_matches_pixels_and_drawing_extent() {
+    let image = asset(
+        "/Width 65 /Height 67 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg"),
+    );
+    for denominator in [2, 4, 8] {
+        let grid = (65_u32.div_ceil(denominator), 67_u32.div_ceil(denominator));
+        let mut source = image.open(Some(grid)).unwrap();
+        let request = |window| ImageRequest {
+            plane: Plane::Image,
+            grid,
+            window,
+            cancel: None,
+        };
+        let window = [1, 2, grid.0 - 1, grid.1 - 1];
+        let crop = source.request(&request(window)).unwrap();
+        let full = source.request(&request([0, 0, grid.0, grid.1])).unwrap();
+        let expected: Vec<_> = (window[1]..window[3])
+            .flat_map(|y| {
+                let start = ((y * grid.0 + window[0]) * 3) as usize;
+                &full.data[start..start + ((window[2] - window[0]) * 3) as usize]
+            })
+            .copied()
+            .collect();
+        assert_eq!(crop.data, expected);
+        let scale =
+            kurbo::Affine::scale_non_uniform(65. / f64::from(grid.0), 67. / f64::from(grid.1));
+        assert_eq!(crop.to_image, scale * kurbo::Affine::translate((1., 2.)));
+    }
+}
+
+#[test]
+fn opening_prefixed_images_checks_space_before_collecting_the_entire_prefix() {
+    let jpeg = include_bytes!("fixtures/progressive-gray.jpg");
+    let mask_jpeg = "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode";
+    let jpx = include_bytes!("../../hayro-jpeg2000/tests/streams/codestream_levels_8.j2k");
+    let mask_jpx = "/Width 128 /Height 96 /BPC 8 /Filter /JPXDecode";
+
+    let mut hex = Vec::new();
+    use std::io::Write;
+    for b in jpeg {
+        write!(&mut hex, "{b:02x}").unwrap();
+    }
+    hex.resize(6 << 20, b'0');
+    for (dict, mask, limit) in [
+        (
+            "/Width 8 /Height 1 /BPC 1 /Filter [/ASCIIHexDecode /CCITTFaxDecode] /SMask 6 0 R",
+            (mask_jpeg, jpeg.as_slice()),
+            512 << 10,
+        ),
+        (
+            "/Width 512 /Height 512 /BPC 8 /Filter [/CCITTFaxDecode /DCTDecode] /SMask 6 0 R",
+            (mask_jpx, jpx.as_slice()),
+            2 << 20,
+        ),
+        (
+            "/Width 512 /Height 512 /BPC 8 /Filter [/ASCIIHexDecode /DCTDecode] /SMask 6 0 R",
+            (mask_jpx, jpx.as_slice()),
+            2 << 20,
+        ),
+    ] {
+        let asset = image_asset(dict, &hex, Some(mask));
+        let (opened, used) =
+            allocations::measure(|| asset.open_with_budget(None, |bytes| bytes <= limit));
+        assert!(
+            matches!(opened, Err(hayro_interpret::RequestError::Budget)),
+            "{dict}"
+        );
+        assert!(used.peak <= limit, "{dict}: {used:?}");
+    }
+}
+
+#[test]
+fn whole_image_decode_uses_the_admitted_prefix() {
+    use std::io::Write;
+    let jpeg = include_bytes!("fixtures/baseline-24x16.jpg");
+    let mut hex = Vec::new();
+    for b in jpeg {
+        write!(&mut hex, "{b:02x}").unwrap();
+    }
+    hex.resize(6 << 20, b'0');
+    let asset = image_asset(
+        "/Width 24 /Height 16 /BPC 8 /CS /DeviceRGB /Filter [/ASCIIHexDecode /DCTDecode] /SMask 6 0 R",
+        &hex,
+        Some((
+            "/Width 128 /Height 96 /BPC 8 /Filter /JPXDecode",
+            include_bytes!("../../hayro-jpeg2000/tests/streams/codestream_levels_8.j2k"),
+        )),
+    );
+    let limit = (3 << 20) + (512 << 10);
+    let (source, used) = allocations::measure(|| {
+        asset
+            .open_with_budget(None, |bytes| bytes <= limit)
+            .unwrap()
+    });
+    assert!(!source.is_streamed());
+    assert!(used.peak <= limit, "{used:?}");
+    assert!(used.allocated <= 8 * limit, "{used:?}");
+}
+
+#[test]
+fn malformed_mask_prefix_preserves_the_decoded_color_plane() {
+    let source = image_asset(
+        "/Width 24 /Height 16 /BPC 8 /CS /DeviceRGB /Filter /DCTDecode /SMask 6 0 R",
+        include_bytes!("fixtures/baseline-24x16.jpg"),
+        Some((
+            "/Width 24 /Height 16 /BPC 8 /Filter [/ASCIIHexDecode /JPXDecode]",
+            b"broken",
+        )),
+    )
+    .open(None)
+    .unwrap();
+    assert_eq!(
+        source.layout().image.format,
+        hayro_interpret::PixelFormat::Rgb
+    );
+    assert!(source.layout().mask.is_none());
 }

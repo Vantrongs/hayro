@@ -11,9 +11,26 @@ use crate::function::interpolate;
 use crate::x_object::image::ImageKind;
 use crate::x_object::image::samples::{Samples, Source};
 use hayro_syntax::bit_reader::BitReader;
-use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageDecodeParams};
+use hayro_syntax::object::stream::{
+    FilterResult, ImageColorSpace, ImageDecodeParams, PreparedImage,
+};
 use smallvec::SmallVec;
 use std::iter;
+
+pub(super) enum CodecInput<'a> {
+    Stream,
+    Prepared(PreparedImage<'a>),
+    Failed(hayro_syntax::object::stream::DecodeFailure),
+}
+
+impl CodecInput<'_> {
+    pub(super) fn input_bytes(&self) -> usize {
+        match self {
+            Self::Prepared(input) => input.input_bytes(),
+            _ => 0,
+        }
+    }
+}
 
 struct DecodeContext<'a> {
     decoded: FilterResult<'a>,
@@ -48,14 +65,16 @@ pub(super) fn image_params(
 fn decode_context<'a>(
     obj: &'a Samples<impl Source>,
     target_dimension: Option<(u32, u32)>,
+    input: &CodecInput<'_>,
 ) -> Option<DecodeContext<'a>> {
     let decode_params = image_params(obj, target_dimension);
     let color_space = obj.color_space.as_ref();
     let gray = color_space.is_none_or(|cs| cs.is_device_gray_or_rgb() && cs.num_components() == 1);
-    let decoded = if gray {
-        obj.stream.open_stream()?.decoded_luma_image(&decode_params)
-    } else {
-        obj.stream.open_stream()?.decoded_image(&decode_params)
+    let decoded = match input {
+        CodecInput::Prepared(image) => image.decode(),
+        CodecInput::Failed(error) => Err(*error),
+        CodecInput::Stream if gray => obj.stream.open_stream()?.decoded_luma_image(&decode_params),
+        CodecInput::Stream => obj.stream.open_stream()?.decoded_image(&decode_params),
     }
     .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
     .ok()?;

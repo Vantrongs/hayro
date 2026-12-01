@@ -58,8 +58,9 @@ impl DecodedMask {
 pub(crate) fn decode_mask(
     obj: &Samples<impl Source>,
     target_dimension: Option<(u32, u32)>,
+    prepared: &super::CodecInput<'_>,
 ) -> Option<DecodedMask> {
-    let ctx = decode_context(obj, target_dimension)?;
+    let ctx = decode_context(obj, target_dimension, prepared)?;
     let tail = super::Tail::of(&ctx, obj)?;
     let width = ctx.width;
     let scale_factors = ctx.scale_factors;

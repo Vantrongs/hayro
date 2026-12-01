@@ -22,6 +22,7 @@ const BLOCK: usize = 8192;
 pub struct DecodedReader<'a> {
     stored: DecryptedReader<'a>,
     layers: Vec<Layer>,
+    layer_bytes: u128,
     source: Pending,
     cancel: Option<CancelArc<AtomicBool>>,
     failed: Option<usize>,
@@ -92,6 +93,7 @@ impl<'a> DecodedReader<'a> {
         Self {
             stored,
             layers: Vec::new(),
+            layer_bytes: 0,
             source: Pending::default(),
             cancel,
             failed: None,
@@ -105,11 +107,12 @@ impl<'a> DecodedReader<'a> {
         filter: Filter,
         params: &Dict<'_>,
         mode: Option<FlateMode>,
+        #[cfg_attr(not(feature = "images"), allow(unused_variables))] fax_height: u32,
     ) -> Option<()> {
         let codec = match filter {
             #[cfg(feature = "images")]
             Filter::CcittFaxDecode if !self.strict => Codec::Fax(
-                super::ccitt::Fax::new(params, 0, self.cancel.clone()),
+                super::ccitt::Fax::new(params, fax_height, self.cancel.clone()),
                 Vec::new(),
             ),
             Filter::AsciiHexDecode => Codec::Hex(None),
@@ -158,10 +161,12 @@ impl<'a> DecodedReader<'a> {
     }
 
     fn push(&mut self, codec: Codec) {
-        self.layers.push(Layer {
+        let layer = Layer {
             codec,
             out: Pending::default(),
-        });
+        };
+        self.layer_bytes += layer.working_bytes() as u128;
+        self.layers.push(layer);
     }
 
     /// Reads the next decoded bytes.
@@ -203,22 +208,8 @@ impl<'a> DecodedReader<'a> {
 
     /// Working storage for filter input, output, predictor rows and Flate state.
     pub fn working_bytes(&self) -> usize {
-        self.layers.iter().fold(BLOCK, |sum, layer| {
-            sum.saturating_add(match &layer.codec {
-                Codec::Predict(p) => {
-                    p.layout
-                        .width
-                        .saturating_mul(if p.layout.tiff && p.layout.bpc != 16 {
-                            3
-                        } else {
-                            5
-                        })
-                }
-                Codec::Flate { .. } => BLOCK + INFLATER_BYTES + 8,
-                Codec::Run { .. } | Codec::Lzw { .. } => 2 * BLOCK,
-                _ => BLOCK,
-            })
-        })
+        let layers = usize::try_from(self.layer_bytes).unwrap_or(usize::MAX);
+        layers.saturating_add(BLOCK + self.layers.capacity() * size_of::<Layer>())
     }
 
     /// Number of bytes produced by Flate stages.
@@ -247,12 +238,37 @@ impl<'a> DecodedReader<'a> {
     pub(crate) fn collect_strict(
         &mut self,
         mut hint: Option<usize>,
+        fits: &dyn Fn(usize) -> bool,
     ) -> Result<Vec<u8>, DecodeFailure> {
+        let working = self.working_bytes();
+        if !fits(working) {
+            return Err(DecodeFailure::Budget);
+        }
         let mut output = Vec::new();
-        self.drain_strict(|bytes| {
-            output.extend_from_slice(bytes);
-            super::reserve_observed(&mut output, &mut hint);
-        })?;
+        let held = core::cell::Cell::new(0_usize);
+        let mut constrained = false;
+        self.try_drain_strict(
+            Some(&|n| fits(held.get().saturating_add(n))),
+            |reader, bytes| {
+                let working = reader.working_bytes();
+                if !fits(working.saturating_add(output.capacity())) {
+                    return Err(DecodeFailure::Budget);
+                }
+                constrained |= super::reserve_with_budget(&mut output, bytes.len(), |n| {
+                    fits(working.saturating_add(n))
+                })?;
+                output.extend_from_slice(bytes);
+                if hint.is_some_and(|n| !fits(working.saturating_add(n))) {
+                    hint = None;
+                }
+                super::reserve_observed(&mut output, &mut hint);
+                held.set(output.capacity());
+                Ok(())
+            },
+        )?;
+        if constrained {
+            output.shrink_to_fit();
+        }
         Ok(output)
     }
 
@@ -260,11 +276,22 @@ impl<'a> DecodedReader<'a> {
         &mut self,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), DecodeFailure> {
+        self.try_drain_strict(None, |_, bytes| {
+            consume(bytes);
+            Ok(())
+        })
+    }
+
+    fn try_drain_strict(
+        &mut self,
+        fits: Option<&dyn Fn(usize) -> bool>,
+        mut consume: impl FnMut(&Self, &[u8]) -> Result<(), DecodeFailure>,
+    ) -> Result<(), DecodeFailure> {
         let mut buffer = [0; BLOCK];
         let mut level = self.layers.len();
         loop {
             loop {
-                let n = match self.pull(level, &mut buffer) {
+                let n = match self.pull_with_budget(level, &mut buffer, fits) {
                     Ok(n) => n,
                     Err(DecodeFailure::StreamDecode) => {
                         level = self.failed.unwrap() + 1;
@@ -276,7 +303,7 @@ impl<'a> DecodedReader<'a> {
                     break;
                 }
                 if level == self.layers.len() {
-                    consume(&buffer[..n]);
+                    consume(self, &buffer[..n])?;
                 }
             }
             if level == 0 {
@@ -306,16 +333,20 @@ impl<'a> DecodedReader<'a> {
         }
     }
 
-    pub(crate) fn ambiguous_flate_header(&mut self) -> Result<bool, DecodeFailure> {
+    pub(crate) fn ambiguous_flate_header(
+        &mut self,
+        fits: Option<&dyn Fn(usize) -> bool>,
+    ) -> Result<bool, DecodeFailure> {
         let mut prefix = [0; 5];
         let mut count = 0;
         while count < prefix.len() {
-            let n = self.pull(self.layers.len(), &mut prefix[count..])?;
+            let n = self.pull_with_budget(self.layers.len(), &mut prefix[count..], fits)?;
             if n == 0 {
                 break;
             }
             count += n;
         }
+        let previous = self.layers.last().map_or(0, Layer::working_bytes);
         let pending = self
             .layers
             .last_mut()
@@ -324,6 +355,8 @@ impl<'a> DecodedReader<'a> {
             .bytes
             .splice(..pending.pos, prefix[..count].iter().copied());
         pending.pos = 0;
+        self.layer_bytes = self.layer_bytes - previous as u128
+            + self.layers.last().map_or(0, Layer::working_bytes) as u128;
         // A zlib header can also start raw DEFLATE only as a stored block with complementary lengths.
         Ok(count == 5
             && zlib_header(&prefix[..2])
@@ -344,6 +377,15 @@ impl<'a> DecodedReader<'a> {
     }
 
     fn pull(&mut self, level: usize, out: &mut [u8]) -> Result<usize, DecodeFailure> {
+        self.pull_with_budget(level, out, None)
+    }
+
+    fn pull_with_budget(
+        &mut self,
+        level: usize,
+        out: &mut [u8],
+        fits: Option<&dyn Fn(usize) -> bool>,
+    ) -> Result<usize, DecodeFailure> {
         let mut i = level;
         loop {
             self.poll()?;
@@ -374,6 +416,16 @@ impl<'a> DecodedReader<'a> {
                 pending.end = n == 0;
                 continue;
             }
+            #[cfg(feature = "images")]
+            let fax_base = if fits.is_some()
+                && let Codec::Fax(_, stored) = &self.layers[i - 1].codec
+            {
+                Some(self.working_bytes() - stored.capacity())
+            } else {
+                None
+            };
+            #[cfg(not(feature = "images"))]
+            let fax_base = None;
             let (before, after) = self.layers.split_at_mut(i - 1);
             let input = before.last_mut().map_or(&mut self.source, |l| &mut l.out);
             if input.pos == input.bytes.len() && !input.end {
@@ -383,12 +435,13 @@ impl<'a> DecodedReader<'a> {
             let layer = &mut after[0];
             layer.out.bytes.clear();
             layer.out.pos = 0;
-            let Some((n, done)) = layer.codec.step(
-                &input.bytes[input.pos..],
-                input.end,
-                &mut layer.out.bytes,
-                self.strict,
-            ) else {
+            let data = &input.bytes[input.pos..];
+            let eof = input.end;
+            let previous = layer.working_bytes();
+            let step = layer.step(data, eof, self.strict, fits.zip(fax_base));
+            self.layer_bytes = self.layer_bytes - previous as u128 + layer.working_bytes() as u128;
+            let step = step?;
+            let Some((n, done)) = step else {
                 self.failed = Some(i - 1);
                 return Err(DecodeFailure::StreamDecode);
             };
@@ -398,7 +451,86 @@ impl<'a> DecodedReader<'a> {
                 self.inflated = self.inflated.saturating_add(layer.out.bytes.len() as u64);
             }
             layer.out.end = done;
+            if matches!(layer.codec, Codec::Lzw { .. })
+                && fits.is_some_and(|f| !f(self.working_bytes()))
+            {
+                return Err(DecodeFailure::Budget);
+            }
         }
+    }
+}
+
+impl Layer {
+    fn working_bytes(&self) -> usize {
+        match &self.codec {
+            Codec::Predict(p) => {
+                p.layout
+                    .width
+                    .saturating_mul(if p.layout.tiff && p.layout.bpc != 16 {
+                        3
+                    } else {
+                        5
+                    })
+            }
+            Codec::Flate { .. } => BLOCK + INFLATER_BYTES + 8,
+            Codec::Run { .. } => 2 * BLOCK,
+            Codec::Lzw { table, .. } => (2 * BLOCK)
+                .max(self.out.bytes.capacity())
+                .saturating_add(table.retained_bytes()),
+            #[cfg(feature = "images")]
+            Codec::Fax(_, stored) => BLOCK
+                .max(self.out.bytes.capacity())
+                .saturating_add(stored.capacity()),
+            _ => BLOCK,
+        }
+    }
+    fn step(
+        &mut self,
+        data: &[u8],
+        eof: bool,
+        strict: bool,
+        #[cfg_attr(not(feature = "images"), allow(unused_variables))] budget: Option<(
+            &dyn Fn(usize) -> bool,
+            usize,
+        )>,
+    ) -> Result<Option<(usize, bool)>, DecodeFailure> {
+        Ok(match &mut self.codec {
+            #[cfg(feature = "images")]
+            Codec::Fax(fax, stored) => {
+                if let Some((fits, base)) = budget {
+                    super::reserve_with_budget(stored, data.len(), |n| {
+                        fits(base.saturating_add(n))
+                    })?;
+                }
+                stored.extend_from_slice(data);
+                if eof {
+                    if budget.is_some() {
+                        stored.shrink_to_fit();
+                    }
+                    let fits_output = |n| {
+                        budget.is_none_or(|(fits, base)| {
+                            fits(base.saturating_add(stored.capacity()).saturating_add(n))
+                        })
+                    };
+                    match fax.decode_with_budget(
+                        stored,
+                        super::ccitt::FaxRows::Packed,
+                        budget.map(|_| &fits_output as &dyn Fn(usize) -> bool),
+                    ) {
+                        Ok(decoded) => self.out.bytes = decoded.data.into_owned(),
+                        Err(e @ (DecodeFailure::Budget | DecodeFailure::Cancelled)) => {
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            return Ok(None);
+                        }
+                    }
+                    *stored = Vec::new();
+                }
+                Some((data.len(), eof))
+            }
+            codec => codec.step(data, eof, &mut self.out.bytes, strict),
+        })
     }
 }
 
@@ -410,18 +542,6 @@ impl Codec {
         out: &mut Vec<u8>,
         strict: bool,
     ) -> Option<(usize, bool)> {
-        #[cfg(feature = "images")]
-        if let Self::Fax(fax, stored) = self {
-            stored.extend_from_slice(data);
-            if eof {
-                *out = fax
-                    .decode(stored, crate::filter::ccitt::FaxRows::Packed)?
-                    .data
-                    .into_owned();
-                *stored = Vec::new();
-            }
-            return Some((data.len(), eof));
-        }
         if let Self::Flate {
             state,
             started,

@@ -1,13 +1,15 @@
 use crate::object::Dict;
 use crate::object::dict::keys::COLOR_TRANSFORM;
-use crate::object::stream::{FilterResult, ImageColorSpace, ImageData, ImageDecodeParams};
+use crate::object::stream::{
+    DecodeFailure, FilterResult, ImageColorSpace, ImageData, ImageDecodeParams,
+};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::colorspace::ColorSpace::CMYK;
-use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
 
 use crate::sync::CancelArc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +20,9 @@ pub struct JpegRows<'a> {
     decoder: JpegDecoder<ZCursor<Cow<'a, [u8]>>>,
     colorspace: ColorSpace,
     stride: usize,
-    streaming: bool,
+    workspace: usize,
+    incomplete_single_scan: bool,
+    finished: bool,
     owned_input_bytes: usize,
 }
 
@@ -27,9 +31,20 @@ pub(crate) fn decode(
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
 ) -> Option<FilterResult<'static>> {
-    let mut rows = JpegRows::new(Cow::Borrowed(data), params, image_params, None)?;
+    let open = || {
+        JpegRows::header(
+            Cow::Borrowed(data),
+            params,
+            image_params,
+            None,
+            None,
+            &|_| true,
+        )
+        .ok()
+    };
+    let mut rows = open()?;
     let frame_bytes = rows.stride.checked_mul(rows.decoder.dimensions()?.1)?;
-    if !rows.streaming || data.len() >= frame_bytes.div_ceil(16) {
+    if data.len() >= frame_bytes.div_ceil(16) {
         return rows.decode_whole();
     }
     let mut output = alloc::vec![0; rows.stride.checked_mul(16)?];
@@ -48,8 +63,7 @@ pub(crate) fn decode(
             None => {
                 drop(samples);
                 drop(rows);
-                let whole = JpegRows::new(Cow::Borrowed(data), params, image_params, None)?;
-                return whole.decode_whole();
+                return open()?.decode_whole();
             }
         }
     }
@@ -64,20 +78,59 @@ impl<'a> JpegRows<'a> {
         image_params: &ImageDecodeParams,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Option<Self> {
-        if image_params.width > u16::MAX as u32 || image_params.height > u16::MAX as u32 {
-            return None;
-        }
+        Self::with_budget(data, params, image_params, cancel, &|_| true).ok()
+    }
 
-        // Some JPEGs have bogus oversized dimensions, so patch them from the image dictionary.
-        let data = maybe_patch_jpeg_dimensions(data, image_params)?;
+    pub(crate) fn with_budget(
+        data: Cow<'a, [u8]>,
+        params: &Dict<'_>,
+        image_params: &ImageDecodeParams,
+        cancel: Option<CancelArc<AtomicBool>>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Self, DecodeFailure> {
+        let target = image_params
+            .target_dimension
+            .filter(|_| !image_params.has_color_key && !image_params.is_indexed);
+        Self::header(data, params, image_params, cancel, target, fits)?.start(fits)
+    }
+
+    pub(crate) fn header(
+        mut data: Cow<'a, [u8]>,
+        params: &Dict<'_>,
+        image_params: &ImageDecodeParams,
+        cancel: Option<CancelArc<AtomicBool>>,
+        target: Option<(u32, u32)>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Self, DecodeFailure> {
+        let invalid = DecodeFailure::ImageDecode;
+        if image_params.width > u16::MAX as u32 || image_params.height > u16::MAX as u32 {
+            return Err(invalid);
+        }
+        let sof = find_marker(&data, false).ok_or(invalid)?;
+        let dims = data.get(sof + 5..sof + 9).ok_or(invalid)?;
+        let height = u16::from_be_bytes([dims[0], dims[1]]);
+        let width = u16::from_be_bytes([dims[2], dims[3]]);
+        let repair =
+            u32::from(width) * u32::from(height) > image_params.width * image_params.height;
         let owned_input_bytes = match &data {
             Cow::Owned(bytes) => bytes.capacity(),
-            Cow::Borrowed(_) => 0,
+            Cow::Borrowed(bytes) if repair => bytes.len(),
+            _ => 0,
         };
-
-        let streaming = find_marker(&data, true)
-            .and_then(|i| data.get(i + 4))
-            .copied();
+        if !fits(owned_input_bytes.saturating_add(size_of::<Self>())) {
+            return Err(DecodeFailure::Budget);
+        }
+        if repair {
+            let bytes = data.to_mut();
+            bytes[sof + 5..sof + 7].copy_from_slice(&(image_params.height as u16).to_be_bytes());
+            bytes[sof + 7..sof + 9].copy_from_slice(&(image_params.width as u16).to_be_bytes());
+        }
+        // Suspension preserves short rows in truncated single-scan images.
+        let incomplete_single_scan = !data.ends_with(&[0xff, 0xd9])
+            && matches!(data[sof + 1], 0xc0 | 0xc1)
+            && find_marker(&data[sof..], true).and_then(|i| data.get(sof + i + 4))
+                == data.get(sof + 9);
+        let components = *data.get(sof + 9).ok_or(invalid)?;
         let options = DecoderOptions::default()
             .set_max_width(u16::MAX as usize)
             .set_max_height(u16::MAX as usize);
@@ -85,7 +138,12 @@ impl<'a> JpegRows<'a> {
         if let Some(cancel) = cancel {
             decoder.set_cancel(move || cancel.load(Ordering::Relaxed));
         }
-        decoder.decode_headers().ok()?;
+        decoder.decode_headers().map_err(decode_failure)?;
+
+        let header_bytes = size_of::<Self>().saturating_add(decoder.metadata_bytes());
+        if !fits(header_bytes.saturating_add(owned_input_bytes)) {
+            return Err(DecodeFailure::Budget);
+        }
 
         let color_transform = params.get::<u8>(COLOR_TRANSFORM);
         let input_color_space = decoder.input_colorspace().unwrap();
@@ -93,7 +151,7 @@ impl<'a> JpegRows<'a> {
         let mut out_colorspace = if let Some(num_components) = image_params.num_components
             && !matches!(num_components, 1 | 3 | 4)
         {
-            ColorSpace::MultiBand(NonZeroU32::new(num_components as u32)?)
+            ColorSpace::MultiBand(NonZeroU32::new(num_components as u32).ok_or(invalid)?)
         } else {
             match input_color_space {
                 ColorSpace::YCbCr => {
@@ -113,25 +171,68 @@ impl<'a> JpegRows<'a> {
         };
 
         // In case image had APP14 marker, we might have to override the colorspace.
-        if input_color_space == CMYK && decoder.info().unwrap().components == 3 {
+        if input_color_space == CMYK && components == 3 {
             out_colorspace = ColorSpace::RGB;
         }
 
-        decoder.set_options(options.jpeg_set_out_colorspace(out_colorspace));
+        let (width, height) = decoder.dimensions().ok_or(invalid)?;
+        let scale = target.and_then(|(w, h)| {
+            [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
+                .into_iter()
+                .find(|scale| {
+                    width.div_ceil(scale.denominator()) >= w as usize
+                        && height.div_ceil(scale.denominator()) >= h as usize
+                })
+        });
+        decoder.set_options(
+            options
+                .jpeg_set_scale(scale)
+                .jpeg_set_out_colorspace(out_colorspace),
+        );
         let stride = decoder
-            .dimensions()?
+            .output_dimensions()
+            .ok_or(invalid)?
             .0
-            .checked_mul(out_colorspace.num_components())?;
-        let streaming = decoder.decoded_scans().is_none()
-            && decoder.dimensions()?.1 != 0
-            && streaming == Some(decoder.info()?.components);
-        (stride != 0).then_some(Self {
+            .checked_mul(out_colorspace.num_components())
+            .filter(|n| *n != 0)
+            .ok_or(invalid)?;
+        Ok(Self {
             decoder,
             colorspace: out_colorspace,
             stride,
-            streaming,
+            workspace: header_bytes,
+            incomplete_single_scan,
+            finished: false,
             owned_input_bytes,
         })
+    }
+
+    fn start(mut self, fits: &dyn Fn(usize) -> bool) -> Result<Self, DecodeFailure> {
+        let mut session = self.session();
+        let status = session.start().map_err(decode_failure)?;
+        if status != ScanlineStatus::Ready {
+            return Err(DecodeFailure::ImageDecode);
+        }
+        let workspace = session.workspace_bytes().ok_or(DecodeFailure::Budget)?;
+        drop(session);
+        self.workspace = workspace
+            .checked_add(self.decoder.metadata_bytes())
+            .ok_or(DecodeFailure::Budget)?;
+        if !fits(self.workspace.saturating_add(self.owned_input_bytes)) {
+            return Err(DecodeFailure::Budget);
+        }
+        Ok(self)
+    }
+
+    /// Bytes reserved for the decoder workspace and owned compressed input.
+    pub fn retained_bytes(&self) -> usize {
+        self.owned_input_bytes.saturating_add(self.workspace)
+    }
+
+    /// Frame dimensions after PDF dictionary repair and before scaling.
+    pub fn coded_dimensions(&self) -> (u32, u32) {
+        let (width, height) = self.decoder.dimensions().unwrap();
+        (width as u32, height as u32)
     }
 
     /// Bytes of owned compressed input retained by this decoder.
@@ -139,8 +240,12 @@ impl<'a> JpegRows<'a> {
         self.owned_input_bytes
     }
 
-    pub(crate) fn streaming(self) -> Option<Self> {
-        self.streaming.then_some(self)
+    fn session(&mut self) -> zune_jpeg::ScanlineDecodeSession<'_, ZCursor<Cow<'a, [u8]>>> {
+        if self.incomplete_single_scan {
+            self.decoder.scanline_output()
+        } else {
+            self.decoder.scanline_output_complete()
+        }
     }
 
     fn decode_whole(mut self) -> Option<FilterResult<'static>> {
@@ -159,23 +264,31 @@ impl<'a> JpegRows<'a> {
         if output.len() < self.stride {
             return None;
         }
-        let mut session = self.decoder.scanline_output();
-        match session.read_scanlines(output, self.stride).ok()? {
+        if self.finished {
+            return Some(0);
+        }
+        let stride = self.stride;
+        let mut session = self.session();
+        let status = session.read_scanlines(output, stride).ok()?;
+        let finished = status == ScanlineReadStatus::Complete;
+        if finished && session.finish().ok()? != ScanlineStatus::Complete {
+            return None;
+        }
+        drop(session);
+        self.finished = finished;
+        match status {
             ScanlineReadStatus::RowsProcessed { rows } if rows > 0 => {
                 transform(self.colorspace, &mut output[..rows * self.stride]);
                 Some(rows)
             }
-            ScanlineReadStatus::Complete if session.finish().ok()? == ScanlineStatus::Complete => {
-                Some(0)
-            }
+            ScanlineReadStatus::Complete if finished => Some(0),
             _ => None,
         }
     }
 
     /// The dimensions and sample format produced by the decoder.
     pub fn metadata(&self) -> ImageData {
-        let width = self.decoder.dimensions().unwrap().0 as u32;
-        let height = self.decoder.dimensions().unwrap().1 as u32;
+        let (width, height) = self.decoder.output_dimensions().unwrap();
 
         ImageData {
             alpha: None,
@@ -188,8 +301,8 @@ impl<'a> JpegRows<'a> {
                 _ => None,
             },
             bits_per_component: 8,
-            width,
-            height,
+            width: width as u32,
+            height: height as u32,
         }
     }
 
@@ -198,6 +311,15 @@ impl<'a> JpegRows<'a> {
             data: Cow::Owned(decoded),
             image_data: Some(self.metadata()),
         }
+    }
+}
+
+fn decode_failure(error: zune_jpeg::errors::DecodeErrors) -> DecodeFailure {
+    use zune_jpeg::errors::DecodeErrors;
+    match error {
+        DecodeErrors::Cancelled => DecodeFailure::Cancelled,
+        DecodeErrors::FormatStatic("Scanline workspace size overflow") => DecodeFailure::Budget,
+        _ => DecodeFailure::ImageDecode,
     }
 }
 
@@ -215,42 +337,6 @@ fn transform(out_colorspace: ColorSpace, decoded: &mut [u8]) {
     }
 }
 
-fn maybe_patch_jpeg_dimensions<'a>(
-    mut data: Cow<'a, [u8]>,
-    image_params: &ImageDecodeParams,
-) -> Option<Cow<'a, [u8]>> {
-    let sof_offset = find_marker(&data, false)?;
-
-    let height_offset = sof_offset.checked_add(5)?;
-    let width_offset = sof_offset.checked_add(7)?;
-
-    let jpeg_height = u16::from_be_bytes([
-        *data.get(height_offset)?,
-        *data.get(height_offset.checked_add(1)?)?,
-    ]);
-    let jpeg_width = u16::from_be_bytes([
-        *data.get(width_offset)?,
-        *data.get(width_offset.checked_add(1)?)?,
-    ]);
-
-    let jpeg_area = (jpeg_width as usize).checked_mul(jpeg_height as usize)?;
-    let image_area = (image_params.width as usize).checked_mul(image_params.height as usize)?;
-    let need_patch = jpeg_area > image_area;
-
-    if !need_patch {
-        return Some(data);
-    }
-
-    let target_w = (image_params.width as u16).to_be_bytes();
-    let target_h = (image_params.height as u16).to_be_bytes();
-
-    let patched = data.to_mut();
-    patched[height_offset..height_offset.checked_add(2)?].copy_from_slice(&target_h);
-    patched[width_offset..width_offset.checked_add(2)?].copy_from_slice(&target_w);
-
-    Some(data)
-}
-
 fn find_marker(data: &[u8], sos: bool) -> Option<usize> {
     let mut i = 0_usize;
 
@@ -263,8 +349,8 @@ fn find_marker(data: &[u8], sos: bool) -> Option<usize> {
         let marker = data[i + 1];
 
         match marker {
+            0xda if sos => return Some(i),
             // SOF0–SOF15, excluding DHT, JPG and DAC.
-            0xDA if sos => return Some(i),
             0xC0..=0xCF if !sos && marker != 0xC4 && marker != 0xC8 && marker != 0xCC => {
                 return Some(i);
             }

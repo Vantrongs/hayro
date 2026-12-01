@@ -121,6 +121,37 @@ impl Filter {
     }
 }
 
+fn reserve_with_budget(
+    output: &mut Vec<u8>,
+    additional: usize,
+    fits: impl Fn(usize) -> bool,
+) -> Result<bool, DecodeFailure> {
+    let needed = output
+        .len()
+        .checked_add(additional)
+        .ok_or(DecodeFailure::Budget)?;
+    if needed <= output.capacity() {
+        return Ok(false);
+    }
+    let preferred = needed.max(output.capacity().saturating_mul(2));
+    let mut capacity = preferred;
+    if !fits(capacity) {
+        if capacity == needed || !fits(needed) {
+            return Err(DecodeFailure::Budget);
+        }
+        loop {
+            capacity = needed + (capacity - needed) / 2;
+            if capacity == needed || fits(capacity) {
+                break;
+            }
+        }
+    }
+    output
+        .try_reserve_exact(capacity - output.len())
+        .map_err(|_| DecodeFailure::Budget)?;
+    Ok(capacity < preferred)
+}
+
 fn reserve_observed(output: &mut Vec<u8>, hint: &mut Option<usize>) {
     if let Some(size) = *hint
         && output.len() >= size.div_ceil(16)

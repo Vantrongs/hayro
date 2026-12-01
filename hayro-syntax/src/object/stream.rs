@@ -213,6 +213,7 @@ pub(super) struct CapturedFilters<'a> {
 }
 
 struct FiltersAndParams<'a> {
+    fax_height: u32,
     filters: SmallVec<[Filter; 2]>,
     params: SmallVec<[Dict<'a>; 2]>,
 }
@@ -227,6 +228,71 @@ pub struct Stream<'a> {
 impl PartialEq for Stream<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.dict == other.dict && self.data == other.data
+    }
+}
+
+/// The compressed input shared by whole-image preflight and decoding.
+#[cfg(feature = "images")]
+pub struct PreparedImage<'a> {
+    params: ImageDecodeParams,
+    filter: Filter,
+    options: Dict<'a>,
+    data: Cow<'a, [u8]>,
+}
+
+#[cfg(feature = "images")]
+impl PreparedImage<'_> {
+    /// Storage held by the compressed input after prefix decoding.
+    pub fn input_bytes(&self) -> usize {
+        owned_bytes(&self.data)
+    }
+
+    /// Dimensions, channels and estimated working bytes, including owned compressed input.
+    pub fn working_set(
+        &self,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<(u32, u32, usize, usize), DecodeFailure> {
+        let input = self.input_bytes();
+        let (width, height, channels, working) = if self.filter == Filter::JpxDecode {
+            let image = crate::filter::jpx::header(&self.data, &self.params)
+                .ok_or(DecodeFailure::ImageDecode)?;
+            let channels =
+                usize::from(image.color_space().num_channels()) + usize::from(image.has_alpha());
+            let planes = (image.width() as usize)
+                .saturating_mul(image.height() as usize)
+                .saturating_mul(channels)
+                .saturating_mul(2 * size_of::<f32>());
+            (image.width(), image.height(), channels, planes)
+        } else {
+            let jpeg = JpegRows::header(
+                Cow::Borrowed(&self.data),
+                &self.options,
+                &self.params,
+                None,
+                None,
+                &|n| fits(input.saturating_add(n)),
+            )?;
+            let meta = jpeg.metadata();
+            let channels = jpeg.stride() / meta.width as usize;
+            let coeffs = (meta.width as usize)
+                .next_multiple_of(8)
+                .saturating_mul((meta.height as usize).next_multiple_of(8))
+                .saturating_mul(channels)
+                .saturating_mul(size_of::<i16>());
+            (
+                meta.width,
+                meta.height,
+                channels,
+                coeffs.saturating_add(jpeg.retained_bytes()),
+            )
+        };
+        Ok((width, height, channels, input.saturating_add(working)))
+    }
+
+    /// Decodes the prepared compressed bytes with the stream's codec parameters.
+    pub fn decode(&self) -> Result<FilterResult<'static>, DecodeFailure> {
+        self.filter
+            .apply(&self.data, &self.options, &self.params, false)
     }
 }
 
@@ -247,6 +313,18 @@ pub struct ImageDecodeParams {
     pub width: u32,
     /// The height of the image as indicated by the image dictionary.
     pub height: u32,
+}
+
+#[cfg(feature = "images")]
+#[expect(
+    clippy::ptr_arg,
+    reason = "The owned allocation determines the charge."
+)]
+fn owned_bytes(data: &Cow<'_, [u8]>) -> usize {
+    match data {
+        Cow::Owned(v) => v.capacity(),
+        Cow::Borrowed(_) => 0,
+    }
 }
 
 impl ImageDecodeParams {
@@ -355,7 +433,11 @@ impl<'a> Stream<'a> {
                 .map(|(f, e)| (f, e.params()))
                 .unzip()
         };
-        FiltersAndParams { filters, params }
+        FiltersAndParams {
+            filters,
+            params,
+            fax_height: 0,
+        }
     }
 
     fn data_filters(&self) -> FiltersAndParams<'a> {
@@ -373,35 +455,40 @@ impl<'a> Stream<'a> {
         &self,
         params: &ImageDecodeParams,
     ) -> Option<(u32, u32, usize, usize)> {
-        let mut prefix = self.data_filters();
-        let filter = prefix.filters.pop()?;
-        let options = prefix.params.pop()?;
-        match filter {
-            Filter::JpxDecode => {
-                let data = self.image_input(&prefix, None)?;
-                let image = crate::filter::jpx::header(&data, params)?;
-                let channels = usize::from(image.color_space().num_channels())
-                    + usize::from(image.has_alpha());
-                let planes = (image.width() as usize)
-                    .saturating_mul(image.height() as usize)
-                    .saturating_mul(channels)
-                    .saturating_mul(2 * size_of::<f32>());
-                Some((image.width(), image.height(), channels, planes))
-            }
-            Filter::DctDecode => {
-                let data = self.image_input(&prefix, None)?;
-                let jpeg = JpegRows::new(data, &options, params, None)?;
-                let meta = jpeg.metadata();
-                let channels = jpeg.stride() / meta.width as usize;
-                let coeffs = (meta.width as usize)
-                    .next_multiple_of(8)
-                    .saturating_mul((meta.height as usize).next_multiple_of(8))
-                    .saturating_mul(channels)
-                    .saturating_mul(size_of::<i16>());
-                Some((meta.width, meta.height, channels, coeffs))
-            }
-            _ => None,
+        let input = self.prepare_image(params, &|_| true).ok()??;
+        input.working_set(&|_| true).ok()
+    }
+
+    /// Prepares a terminal JPEG or JPEG 2000 input for inspection and decoding within the supplied budget.
+    #[cfg(feature = "images")]
+    pub fn prepare_image(
+        &self,
+        params: &ImageDecodeParams,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Option<PreparedImage<'a>>, DecodeFailure> {
+        if self.has_external_file() {
+            return Err(DecodeFailure::StreamDecode);
         }
+        let mut prefix = self.data_filters();
+        let Some(filter @ (Filter::DctDecode | Filter::JpxDecode)) = prefix.filters.pop() else {
+            return Ok(None);
+        };
+        if prefix
+            .filters
+            .iter()
+            .any(|f| f.is_image() && *f != Filter::CcittFaxDecode)
+        {
+            return Ok(None);
+        }
+        prefix.fax_height = params.height;
+        let options = prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?;
+        let data = self.image_input(&prefix, None, fits)?;
+        Ok(Some(PreparedImage {
+            params: params.clone(),
+            filter,
+            options,
+            data,
+        }))
     }
 
     /// Packed output bytes for a terminal CCITT filter.
@@ -430,14 +517,33 @@ impl<'a> Stream<'a> {
         params: &ImageDecodeParams,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Option<FilterResult<'static>> {
+        self.fax_image_with_budget(params, cancel, &|_| true).ok()
+    }
+
+    /// Decodes packed fax rows within the supplied input and output budget.
+    #[cfg(feature = "images")]
+    pub fn fax_image_with_budget(
+        &self,
+        params: &ImageDecodeParams,
+        cancel: Option<CancelArc<AtomicBool>>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<FilterResult<'static>, DecodeFailure> {
         let mut prefix = self.data_filters();
         if prefix.filters.pop() != Some(Filter::CcittFaxDecode) {
-            return None;
+            return Err(DecodeFailure::ImageDecode);
         }
-        let fax =
-            crate::filter::ccitt::Fax::new(&prefix.params.pop()?, params.height, cancel.clone());
-        let data = self.image_input(&prefix, cancel)?;
-        fax.decode(&data, crate::filter::ccitt::FaxRows::Packed)
+        let fax = crate::filter::ccitt::Fax::new(
+            &prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?,
+            params.height,
+            cancel.clone(),
+        );
+        let data = self.image_input(&prefix, cancel, fits)?;
+        let held = owned_bytes(&data);
+        fax.decode_with_budget(
+            &data,
+            crate::filter::ccitt::FaxRows::Packed,
+            Some(&|n| fits(held.saturating_add(n))),
+        )
     }
 
     #[cfg(feature = "images")]
@@ -445,11 +551,12 @@ impl<'a> Stream<'a> {
         &self,
         prefix: &FiltersAndParams<'_>,
         cancel: Option<CancelArc<AtomicBool>>,
-    ) -> Option<Cow<'a, [u8]>> {
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         if prefix.filters.is_empty() {
-            self.try_raw_data().ok()
+            self.raw_data_with_budget(fits)
         } else {
-            self.collect_filters(prefix, false, cancel, None).ok()
+            self.collect_filters_with_budget(prefix, false, cancel, None, fits)
         }
     }
 
@@ -460,13 +567,24 @@ impl<'a> Stream<'a> {
         params: &ImageDecodeParams,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Option<JpegRows<'a>> {
+        self.jpeg_rows_with_budget(params, cancel, &|_| true).ok()
+    }
+
+    /// Opens native JPEG rows at a resolution covering the target within the supplied budget.
+    #[cfg(feature = "images")]
+    pub fn jpeg_rows_with_budget(
+        &self,
+        params: &ImageDecodeParams,
+        cancel: Option<CancelArc<AtomicBool>>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<JpegRows<'a>, DecodeFailure> {
         let mut prefix = self.data_filters();
         if prefix.filters.pop() != Some(Filter::DctDecode) {
-            return None;
+            return Err(DecodeFailure::ImageDecode);
         }
-        let jpeg_params = prefix.params.pop()?;
-        let data = self.image_input(&prefix, cancel.clone())?;
-        JpegRows::new(data, &jpeg_params, params, cancel)?.streaming()
+        let jpeg_params = prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?;
+        let data = self.image_input(&prefix, cancel.clone(), fits)?;
+        JpegRows::with_budget(data, &jpeg_params, params, cancel, fits)
     }
 
     /// Opens a forward reader of the stream's data filters.
@@ -486,7 +604,7 @@ impl<'a> Stream<'a> {
         let mut reader = DecodedReader::new(self.decrypted_reader()?, cancel, strict);
         for (filter, params) in filters.filters.iter().zip(&filters.params) {
             reader
-                .add(*filter, params, None)
+                .add(*filter, params, None, filters.fax_height)
                 .ok_or(DecodeFailure::StreamDecode)?;
         }
         Ok(reader)
@@ -519,11 +637,11 @@ impl<'a> Stream<'a> {
         let mut modes = Vec::new();
         for (&filter, params) in filters.filters.iter().zip(&filters.params) {
             let mut mode = FlateMode::Detect;
-            if filter == Filter::FlateDecode && reader.ambiguous_flate_header()? {
+            if filter == Filter::FlateDecode && reader.ambiguous_flate_header(None)? {
                 mode = FlateMode::Wrapped;
                 loop {
                     reader
-                        .add(filter, params, Some(mode))
+                        .add(filter, params, Some(mode), filters.fax_height)
                         .ok_or(DecodeFailure::StreamDecode)?;
                     let result = reader.drain_strict(|_| {});
                     let retry = reader.retry();
@@ -532,7 +650,7 @@ impl<'a> Stream<'a> {
                         filters.filters.iter().zip(&filters.params).zip(&modes)
                     {
                         reader
-                            .add(prior, params, Some(mode))
+                            .add(prior, params, Some(mode), filters.fax_height)
                             .ok_or(DecodeFailure::StreamDecode)?;
                     }
                     match result {
@@ -546,7 +664,7 @@ impl<'a> Stream<'a> {
             }
             modes.push(mode);
             reader
-                .add(filter, params, Some(mode))
+                .add(filter, params, Some(mode), filters.fax_height)
                 .ok_or(DecodeFailure::StreamDecode)?;
         }
         reader.drain_strict(out)
@@ -559,26 +677,44 @@ impl<'a> Stream<'a> {
         cancel: Option<CancelArc<AtomicBool>>,
         hint: Option<usize>,
     ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        self.collect_filters_with_budget(filters, strict, cancel, hint, &|_| true)
+    }
+
+    fn collect_filters_with_budget(
+        &self,
+        filters: &FiltersAndParams<'_>,
+        strict: bool,
+        cancel: Option<CancelArc<AtomicBool>>,
+        hint: Option<usize>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         let mut reader = self.forward(filters, cancel.clone(), strict)?;
-        match reader.collect_strict(hint) {
+        match reader.collect_strict(hint, fits) {
             Err(DecodeFailure::StreamDecode) if reader.retry().is_some() => {}
             result => return result.map(Cow::Owned),
         }
         drop(reader);
         let mut input;
+        let mut held = 0_usize;
         let mut chain = DecodedReader::new(self.decrypted_reader()?, cancel.clone(), strict);
         for (&filter, params) in filters.filters.iter().zip(&filters.params) {
-            let mode = if filter == Filter::FlateDecode && chain.ambiguous_flate_header()? {
-                let bytes = chain.collect_strict(None)?;
+            let mode = if filter == Filter::FlateDecode
+                && chain.ambiguous_flate_header(Some(&|n| fits(held.saturating_add(n))))?
+            {
+                let bytes = chain.collect_strict(None, &|n| fits(held.saturating_add(n)))?;
                 drop(chain);
                 input = bytes;
+                held = input.capacity();
                 let mut mode = FlateMode::Wrapped;
                 loop {
                     let mut probe =
                         DecodedReader::new(DecryptedReader::plain(&input), cancel.clone(), strict);
                     probe
-                        .add(filter, params, Some(mode))
+                        .add(filter, params, Some(mode), filters.fax_height)
                         .ok_or(DecodeFailure::StreamDecode)?;
+                    if !fits(held.saturating_add(probe.working_bytes())) {
+                        return Err(DecodeFailure::Budget);
+                    }
                     match probe.drain_strict(|_| {}) {
                         Ok(()) => break,
                         Err(DecodeFailure::StreamDecode) => {
@@ -593,10 +729,12 @@ impl<'a> Stream<'a> {
                 Some(FlateMode::Detect)
             };
             chain
-                .add(filter, params, mode)
+                .add(filter, params, mode, filters.fax_height)
                 .ok_or(DecodeFailure::StreamDecode)?;
         }
-        chain.collect_strict(hint).map(Cow::Owned)
+        chain
+            .collect_strict(hint, &|n| fits(held.saturating_add(n)))
+            .map(Cow::Owned)
     }
 
     /// Whether a file specification supplies the stream's data.
@@ -658,6 +796,13 @@ impl<'a> Stream<'a> {
 
     /// Decrypted stream bytes or a decryption error.
     pub fn try_raw_data(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        self.raw_data_with_budget(&|_| true)
+    }
+
+    fn raw_data_with_budget(
+        &self,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         if self.has_external_file() {
             return Err(DecodeFailure::StreamDecode);
         }
@@ -671,6 +816,7 @@ impl<'a> Stream<'a> {
             };
 
             match self.dict.obj_id() {
+                Some(_) if !fits(self.data.len()) => Err(DecodeFailure::Budget),
                 Some(obj_id) => Ok(Cow::Owned(
                     ctx.xref()
                         .decrypt(obj_id, self.data, target)
@@ -1018,6 +1164,8 @@ pub(crate) fn forward_stream_opener(r: &mut Reader<'_>, ends: &impl Ends) -> Opt
 #[derive(Debug, Copy, Clone)]
 /// A failure that can occur during decoding a data stream.
 pub enum DecodeFailure {
+    /// The caller declined the required decoder storage.
+    Budget,
     /// Decoding was cancelled.
     Cancelled,
     /// An image stream failed to decode.

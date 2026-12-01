@@ -1,9 +1,7 @@
 use super::*;
 use crate::x_object::decode::{convert_band, premultiply, unblend_matte};
 use hayro_syntax::Filter;
-use hayro_syntax::object::stream::{
-    DecodedReader, ImageData as Metadata, ImageDecodeParams, JpegRows,
-};
+use hayro_syntax::object::stream::{DecodedReader, ImageData as Metadata, JpegRows};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 use tempfile::{SpooledTempFile, spooled_tempfile};
@@ -88,6 +86,8 @@ pub(super) struct Bands {
     reader: StreamRows,
     scratch: Vec<u8>,
     decoder_scratch: usize,
+    producer_budget: usize,
+    target: Option<(u32, u32)>,
 
     token: Arc<AtomicBool>,
     spool: Spool,
@@ -112,23 +112,44 @@ pub(super) struct Band {
 }
 
 impl Bands {
-    pub(super) fn new(asset: &ImageAsset, token: &Arc<AtomicBool>) -> Option<Self> {
-        Self::from_stream(&asset.0.samples, token.clone())
+    pub(super) fn new(
+        asset: &ImageAsset,
+        token: &Arc<AtomicBool>,
+        hint: Option<(u32, u32)>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Self, RequestError> {
+        Self::from_stream(&asset.0.samples, token.clone(), hint, fits)
     }
 
-    fn from_stream(obj: &Samples<OwnedStream>, token: Arc<AtomicBool>) -> Option<Self> {
+    fn from_stream(
+        obj: &Samples<OwnedStream>,
+        token: Arc<AtomicBool>,
+        hint: Option<(u32, u32)>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Self, RequestError> {
         if obj.in_data != 0 {
-            return None;
+            return Err(RequestError::Failed);
         }
         let mask = if obj.has_mask_stream {
             Some(Box::new(Self::from_stream(
-                obj.mask.as_deref()?,
+                obj.mask.as_deref().ok_or(RequestError::Failed)?,
                 token.clone(),
+                None,
+                fits,
             )?))
         } else {
             None
         };
-        let cs = obj.color_space.as_ref()?;
+        let cs = obj.color_space.as_ref().ok_or(RequestError::Failed)?;
+        let target = hint.filter(|_| {
+            obj.kind == ImageKind::Image
+                && mask.is_none()
+                && obj.key.is_none()
+                && cs.is_device_gray_or_rgb()
+                && obj.transfer_function.is_none()
+                && obj.decode.is_none()
+        });
+        let mask_bytes = mask.as_ref().map_or(0, |m| m.open_bytes());
         let keyed = obj.transparent_tail(cs.num_components());
         let channels = usize::from(cs.num_components());
         let bpc = obj.bpc.unwrap_or(if obj.kind == ImageKind::StencilMask {
@@ -136,17 +157,29 @@ impl Bands {
         } else {
             8
         });
-        let (reader, metadata) = Self::producer(obj, &token)?;
+        let producer_budget = std::cell::Cell::new(0);
+        let (reader, metadata) = Self::producer(obj, &token, target, &|bytes| {
+            record_approved(
+                &producer_budget,
+                bytes,
+                fits(mask_bytes.saturating_add(bytes)),
+            )
+        })?;
+        let (width, height) = metadata
+            .as_ref()
+            .map_or((obj.width, obj.height), |m| (m.width, m.height));
         let bits = metadata.as_ref().map_or(bpc, |i| i.bits_per_component);
         if !matches!(bits, 1..=16) {
-            return None;
+            return Err(RequestError::Failed);
         }
-        let stride = (obj.width as usize)
-            .checked_mul(channels)?
-            .checked_mul(usize::from(bits))?
+        let stride = (width as usize)
+            .checked_mul(channels)
+            .ok_or(RequestError::Failed)?
+            .checked_mul(usize::from(bits))
+            .ok_or(RequestError::Failed)?
             .div_ceil(8);
         if stride == 0 {
-            return None;
+            return Err(RequestError::Failed);
         }
         let gray = obj
             .transfer_function
@@ -164,9 +197,12 @@ impl Bands {
             });
         let mut layout = ImageLayout {
             image: PlaneLayout {
-                width: obj.width,
-                height: obj.height,
-                to_image: (1., 1.),
+                width,
+                height,
+                to_image: (
+                    f64::from(obj.width) / f64::from(width),
+                    f64::from(obj.height) / f64::from(height),
+                ),
                 interpolate: obj.interpolate,
                 format: match (obj.kind, gray, keyed && mask.is_none()) {
                     (ImageKind::Image, true, true) => PixelFormat::LumaAlpha,
@@ -188,7 +224,7 @@ impl Bands {
                 layout.image.format = sample_format.with_alpha();
             } else {
                 if matte.is_some() {
-                    return None;
+                    return Err(RequestError::Failed);
                 }
                 layout.mask = Some(PlaneLayout {
                     to_image: (
@@ -206,7 +242,9 @@ impl Bands {
             Producer::Filter(f) => band.min(BAND_BYTES).saturating_add(f.working_bytes()),
             _ => 0,
         });
-        Some(Self {
+        let bands = Self {
+            producer_budget: producer_budget.get(),
+            target,
             decoder_scratch,
             mask,
             matte,
@@ -224,77 +262,115 @@ impl Bands {
             bits,
             keyed,
             layout,
-        })
+        };
+        if (bands.producer_budget != 0
+            || bands.mask.as_ref().is_some_and(|m| m.producer_budget != 0))
+            && !fits(bands.open_bytes())
+        {
+            return Err(RequestError::Budget);
+        }
+        Ok(bands)
+    }
+
+    fn open_bytes(&self) -> usize {
+        self.retained_bytes()
+            .saturating_add(self.band_buffers())
+            .saturating_add(self.mask.as_ref().map_or(0, |m| m.band_buffers()))
+    }
+
+    fn band_buffers(&self) -> usize {
+        if self.decoder_scratch == 0 {
+            return 0;
+        }
+        self.decoder_scratch.saturating_add(
+            BAND_BYTES.min(
+                self.stride
+                    .saturating_mul(self.layout.image.height as usize),
+            ),
+        )
     }
 
     fn producer(
         obj: &Samples<OwnedStream>,
         token: &Arc<AtomicBool>,
-    ) -> Option<(StreamRows, Option<Metadata>)> {
-        let cs = obj.color_space.as_ref()?;
+        target: Option<(u32, u32)>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<(StreamRows, Option<Metadata>), RequestError> {
+        let cs = obj.color_space.as_ref().ok_or(RequestError::Failed)?;
         let channels = usize::from(cs.num_components());
-        let params = ImageDecodeParams {
-            is_indexed: cs.is_indexed(),
-            num_components: Some(cs.num_components()),
-            width: obj.width,
-            height: obj.height,
-            ..Default::default()
-        };
+        let params = crate::x_object::decode::image_params(obj, target);
         let mut metadata = None;
         let reader = StreamRows::try_new(obj.stream.clone(), |owned| {
-            let stream = owned.get().ok_or(())?;
+            let stream = owned.get().ok_or(RequestError::Failed)?;
             let last_filter = stream.filters().into_iter().rfind(|&f| f != Filter::Crypt);
             if last_filter.is_none() {
-                let mut reader = stream.decrypted_reader().map_err(|_| ())?;
+                let mut reader = stream.decrypted_reader().map_err(RequestError::from)?;
                 if reader.can_seek() {
                     return Ok(Producer::Direct(reader.skip(usize::MAX) as u64));
                 }
             }
             if last_filter == Some(Filter::CcittFaxDecode) {
-                let fax = stream.fax_image(&params, Some(token.clone())).ok_or(())?;
-                let info = fax.image_data.ok_or(())?;
+                if !fits(stream.fax_bytes(obj.height).ok_or(RequestError::Failed)?) {
+                    return Err(RequestError::Budget);
+                }
+                let fax = stream
+                    .fax_image_with_budget(&params, Some(token.clone()), fits)
+                    .map_err(RequestError::from)?;
+                let info = fax.image_data.ok_or(RequestError::Failed)?;
                 if params.width != info.width || params.height != info.height || channels != 1 {
-                    return Err(());
+                    return Err(RequestError::Failed);
                 }
                 metadata = Some(info);
                 return Ok(Producer::Packed(fax.data.into_owned()));
             }
             if last_filter == Some(Filter::DctDecode) {
-                let jpeg = stream.jpeg_rows(&params, Some(token.clone())).ok_or(())?;
+                let jpeg = stream
+                    .jpeg_rows_with_budget(&params, Some(token.clone()), fits)
+                    .map_err(RequestError::from)?;
                 let info = jpeg.metadata();
-                if info.width != params.width
-                    || info.height != params.height
+                if jpeg.coded_dimensions() != (params.width, params.height)
                     || jpeg.stride() != info.width as usize * channels
                 {
-                    return Err(());
+                    return Err(RequestError::Failed);
                 }
                 metadata = Some(info);
                 Ok(Producer::Jpeg(Box::new(jpeg)))
             } else {
                 Ok(Producer::Filter(Box::new(
-                    stream.decoded_reader(Some(token.clone())).map_err(|_| ())?,
+                    stream
+                        .decoded_reader(Some(token.clone()))
+                        .map_err(RequestError::from)?,
                 )))
             }
-        })
-        .ok()?;
-        Some((reader, metadata))
+        })?;
+        Ok((reader, metadata))
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
         let storage = match &self.spool {
+            Spool::File(file) if file.is_rolled() => 0,
             Spool::File(_) => usize::try_from(self.bytes).unwrap_or(usize::MAX),
             Spool::Window { data, .. } => data.capacity(),
         };
         let producer_bytes = self.reader.with_dependent(|_, r| match r {
             Producer::Packed(bytes) => bytes.capacity(),
-            Producer::Jpeg(jpeg) => jpeg.owned_input_bytes(),
+            Producer::Jpeg(jpeg) => jpeg.retained_bytes(),
             Producer::Filter(f) => size_of_val(&**f) + f.retained_bytes(),
             _ => 0,
         });
         storage
+            .saturating_add(size_of::<Self>())
             .saturating_add(self.scratch.capacity())
             .saturating_add(producer_bytes)
             .saturating_add(self.mask.as_ref().map_or(0, |m| m.retained_bytes()))
+    }
+
+    pub(super) fn spooled_bytes(&self) -> u64 {
+        let storage = match &self.spool {
+            Spool::File(file) if file.is_rolled() => self.bytes,
+            _ => 0,
+        };
+        storage.saturating_add(self.mask.as_ref().map_or(0, |m| m.spooled_bytes()))
     }
 
     fn advance(
@@ -313,9 +389,12 @@ impl Bands {
         if let Spool::Window { base, data } = &mut self.spool
             && start < *base
         {
-            self.reader = Self::producer(obj, &self.token)
-                .ok_or(RequestError::Failed)?
-                .0;
+            self.reader
+                .with_dependent_mut(|_, producer| *producer = Producer::Finished);
+            self.reader = Self::producer(obj, &self.token, self.target, &|n| {
+                n <= self.producer_budget
+            })?
+            .0;
             self.bytes = 0;
             self.eof = false;
             *base = 0;
@@ -331,6 +410,8 @@ impl Bands {
         if !direct && self.bytes < end_bytes && !self.eof {
             let result = self.reader.with_dependent_mut(|_, r| match r {
                 Producer::Jpeg(jpeg) => {
+                    self.scratch
+                        .reserve_exact(read_size.saturating_sub(self.scratch.len()));
                     self.scratch.resize(read_size, 0);
                     jpeg.read(&mut self.scratch).map(|n| n * self.stride)
                 }
@@ -596,22 +677,18 @@ impl Bands {
             let finished = b
                 .reader
                 .with_dependent(|_, r| matches!(r, Producer::Finished));
-            let scratch = if !fresh && finished && matches!(b.spool, Spool::File(_)) {
-                0
-            } else {
-                b.decoder_scratch
+            let rewind_before = match &b.spool {
+                Spool::Window { base, .. } if !fresh => base.div_ceil(b.stride as u64),
+                _ => 0,
             };
             NativeLayout {
                 bits: b.pixel_bits,
                 channels: b.pixel_bits / usize::from(b.bits) + usize::from(b.keyed),
                 converted: b.sample_format.channels(),
-                decoder: if scratch == 0 {
-                    0
-                } else {
-                    scratch.saturating_add(
-                        BAND_BYTES.min(b.stride.saturating_mul(b.layout.image.height as usize)),
-                    )
-                },
+                buffers: b.band_buffers(),
+                finished: finished && !fresh,
+                rewind_before,
+                producer_budget: b.producer_budget,
                 rows: self.request_rows(plane),
             }
         };
@@ -644,19 +721,32 @@ pub(super) struct NativeLayout {
     bits: usize,
     channels: usize,
     converted: usize,
-    decoder: usize,
+    buffers: usize,
+    finished: bool,
+    rewind_before: u64,
+    producer_budget: usize,
     rows: usize,
 }
 
 impl NativeLayout {
+    pub(super) fn decoder_bytes(self, first: u32) -> usize {
+        if u64::from(first) < self.rewind_before {
+            self.buffers.saturating_add(self.producer_budget)
+        } else if self.finished {
+            0
+        } else {
+            self.buffers
+        }
+    }
+
     pub(super) fn bytes(self, mapped: [u32; 4]) -> usize {
         let align = 8 >> self.bits.trailing_zeros().min(3);
         let columns = mapped[2] as usize - (mapped[0] as usize / align * align);
         let rows = self.rows.min((mapped[3] - mapped[1]) as usize);
         let row = columns.saturating_mul(self.bits).div_ceil(8);
-        self.decoder.saturating_add(rows.saturating_mul(
+        rows.saturating_mul(
             row.saturating_add(columns.saturating_mul(self.channels + self.converted)),
-        ))
+        )
     }
 }
 
@@ -664,6 +754,221 @@ impl NativeLayout {
 mod tests {
     use super::*;
     use crate::x_object::asset::short_rows::{image, pdf};
+
+    #[test]
+    fn jpeg_bands_cover_the_drawing_and_release_the_decoder() {
+        let progressive =
+            include_bytes!("../../../../hayro-syntax/tests/fixtures/progressive-65x67.jpg")
+                .as_slice();
+        let sequential =
+            include_bytes!("../../../../hayro-syntax/tests/fixtures/sequential-65x65.jpg")
+                .as_slice();
+        for (data, h) in [
+            (progressive, 67_u32),
+            (&progressive[..progressive.len() - 2], 67),
+            (sequential, 65),
+        ] {
+            let dict = format!("/Width 65 /Height {h} /CS /DeviceRGB /BPC 8 /Filter /DCTDecode");
+            let doc = pdf(&[(&dict, data)]);
+            let asset = image(&doc).asset(None);
+            for denominator in [1, 2, 4, 8] {
+                let grid = (65_u32.div_ceil(denominator), h.div_ceil(denominator));
+                let mut source = asset.open(Some(grid)).unwrap();
+                let layout = source.layout().image;
+                assert_eq!((layout.width, layout.height), grid);
+                assert_eq!(
+                    layout.to_image,
+                    (65. / f64::from(grid.0), f64::from(h) / f64::from(grid.1))
+                );
+                let result = source
+                    .request(&ImageRequest {
+                        plane: Plane::Image,
+                        grid,
+                        window: [0, 0, grid.0, grid.1],
+                        cancel: None,
+                    })
+                    .unwrap();
+                assert_eq!(result.rows_decoded, grid.1);
+                assert_eq!(result.data.len(), (grid.0 * grid.1 * 3) as usize);
+                assert!(
+                    source
+                        .bands
+                        .unwrap()
+                        .reader
+                        .with_dependent(|_, r| matches!(r, Producer::Finished))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cmyk_color_conversion_uses_the_coded_grid() {
+        let doc = pdf(&[(
+            "/Width 65 /Height 67 /CS /DeviceCMYK /BPC 8 /Filter /DCTDecode",
+            include_bytes!("../../../tests/fixtures/progressive-cmyk.jpg"),
+        )]);
+        let source = image(&doc).asset(None).open(Some((9, 9))).unwrap();
+        assert!(source.is_streamed());
+        assert_eq!(
+            (source.layout.image.width, source.layout.image.height),
+            (65, 67)
+        );
+    }
+
+    #[test]
+    fn truncated_trailing_app_preserves_the_final_baseline_row() {
+        let jpeg = include_bytes!("../../../tests/fixtures/baseline-24x16.jpg");
+        let mut truncated = jpeg[..jpeg.len() - 2].to_vec();
+        truncated.extend_from_slice(&[0xff, 0xe1, 0, 20, 1, 2]);
+        let last_row = |data: &[u8]| {
+            let doc = pdf(&[(
+                "/Width 24 /Height 16 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+                data,
+            )]);
+            let mut source = image(&doc).asset(None).open(None).unwrap();
+            assert!(source.is_streamed());
+            source
+                .request(&ImageRequest {
+                    plane: Plane::Image,
+                    grid: (24, 16),
+                    window: [0, 15, 24, 16],
+                    cancel: None,
+                })
+                .unwrap()
+                .data
+        };
+        assert_eq!(last_row(&truncated), last_row(jpeg));
+    }
+
+    #[test]
+    fn packed_color_checks_space_with_the_jpeg_mask_live() {
+        let doc = pdf(&[
+            (
+                "/Width 4096 /Height 2048 /BPC 1 /Filter /CCITTFaxDecode /DecodeParms << /Columns 4096 >> /SMask 4 0 R",
+                &[0x35, 0x14],
+            ),
+            (
+                "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode",
+                include_bytes!("../../../tests/fixtures/progressive-gray.jpg"),
+            ),
+        ]);
+        let asset = image(&doc).asset(None);
+        assert!(matches!(
+            asset.open_with_budget(None, |n| n <= 4096 * 2048 / 8),
+            Err(RequestError::Budget)
+        ));
+    }
+
+    #[test]
+    fn separate_mask_retry_accounts_for_reopening_color() {
+        let doc = pdf(&[
+            (
+                "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode /SMask 4 0 R",
+                include_bytes!("../../../tests/fixtures/progressive-gray.jpg"),
+            ),
+            ("/Width 1 /Height 1 /BPC 8", &[255]),
+        ]);
+        let mut source = image(&doc).asset(None).open(None).unwrap();
+        let token = source.cancel_token().unwrap();
+        token.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            source.request(&ImageRequest {
+                plane: Plane::Image,
+                grid: (512, 512),
+                window: [0, 0, 1, 1],
+                cancel: None
+            }),
+            Err(RequestError::Cancelled)
+        ));
+        token.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mask = ImageRequest {
+            plane: Plane::Mask,
+            grid: (1, 1),
+            window: [0, 0, 1, 1],
+            cancel: None,
+        };
+        let scratch = source.request_scratch(mask.plane, mask.grid).unwrap()(mask.window);
+        assert_eq!(source.request(&mask).unwrap().data, [255]);
+        assert!(scratch >= source.checkpoint_bytes());
+    }
+
+    #[test]
+    fn retry_and_failed_spill_reuse_only_approved_prefix_capacity() {
+        let jpeg = include_bytes!("../../../tests/fixtures/progressive-gray.jpg");
+        let mut hex = Vec::new();
+        for b in jpeg {
+            write!(&mut hex, "{b:02x}").unwrap();
+        }
+        hex.resize(6 << 20, b'0');
+        let doc = pdf(&[(
+            "/Width 512 /Height 512 /BPC 8 /Filter [/ASCIIHexDecode /DCTDecode]",
+            &hex,
+        )]);
+        let asset = image(&doc).asset(None);
+        let limit = (3 << 20) + (768 << 10);
+        let denied_growth = std::cell::Cell::new(false);
+        let mut source = asset
+            .open_with_budget(None, |n| {
+                if n > limit {
+                    denied_growth.set(true);
+                }
+                n <= limit
+            })
+            .unwrap();
+        assert!(denied_growth.get());
+        assert!(source.band_budget <= limit);
+        assert!(source.bands.as_ref().unwrap().producer_budget <= limit);
+        let scratch = |s: &ImageSource, y| {
+            s.request_scratch(Plane::Image, (512, 512)).unwrap()([0, y, 512, y + 1])
+        };
+        let forward = scratch(&source, 0);
+        let recreate = source.bands.as_ref().unwrap().producer_budget;
+        assert!(forward < recreate);
+        let token = source.cancel_token().unwrap();
+        let row = |y| ImageRequest {
+            plane: Plane::Image,
+            grid: (512, 512),
+            window: [0, y, 512, y + 1],
+            cancel: None,
+        };
+        token.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            source.request(&row(0)),
+            Err(RequestError::Cancelled)
+        ));
+        assert!(source.bands.is_none());
+        assert!(matches!(
+            source.request(&row(0)),
+            Err(RequestError::Cancelled)
+        ));
+        assert!(scratch(&source, 0) >= recreate);
+        token.store(false, std::sync::atomic::Ordering::Relaxed);
+        let first = source.request(&row(0)).unwrap().data;
+        let bad_dir = tempfile::NamedTempFile::new().unwrap();
+        source.bands.as_mut().unwrap().spool =
+            Spool::File(SpooledTempFile::new_in(0, bad_dir.path()));
+        source.request(&row(511)).unwrap();
+        assert!(scratch(&source, 0) >= recreate);
+        assert!(scratch(&source, 511) < recreate);
+        assert_eq!(source.request(&row(0)).unwrap().data, first);
+        assert!(source.bands.as_ref().unwrap().producer_budget <= limit);
+    }
+
+    #[test]
+    fn source_sample_operations_keep_full_jpeg_resolution() {
+        let data = include_bytes!("../../../tests/fixtures/progressive-gray.jpg");
+        for operands in ["/Mask [0 0]", "/CS [/Indexed /DeviceRGB 1 <ffffff000000>]"] {
+            let dict = format!("/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode {operands}");
+            let doc = pdf(&[(&dict, data)]);
+            let asset = image(&doc).asset(None);
+            let source = asset.open(Some((64, 64))).unwrap();
+            assert!(source.is_streamed());
+            assert_eq!(
+                (source.layout.image.width, source.layout.image.height),
+                (512, 512)
+            );
+        }
+    }
 
     #[test]
     fn failed_spill_preserves_decoder_errors() {

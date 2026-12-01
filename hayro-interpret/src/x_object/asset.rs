@@ -1,5 +1,6 @@
 mod bands;
 use super::area::Area;
+use super::decode::CodecInput;
 use super::image::samples::Samples;
 use super::image::{ImageKind, ImageXObject};
 use crate::ImageData;
@@ -8,7 +9,7 @@ use crate::interpret::state::ActiveTransferFunction;
 #[cfg(test)]
 use crate::{WarningSinkFn, cache::Cache};
 use bands::Bands;
-use hayro_syntax::object::stream::OwnedStream;
+use hayro_syntax::object::stream::{DecodeFailure, OwnedStream};
 use kurbo::Affine;
 use std::sync::Arc;
 
@@ -66,7 +67,7 @@ impl ImageAsset {
         self.open_with_budget(hint, |_| true).ok()
     }
 
-    /// Checks space for whole-image samples before starting a non-streaming decode.
+    /// Opens a decoder covering the target dimensions within the supplied workspace budget.
     pub fn open_with_budget(
         &self,
         hint: Option<(u32, u32)>,
@@ -84,57 +85,40 @@ impl ImageAsset {
         if packed != 0 && !fits(packed) {
             return Err(RequestError::Budget);
         }
-        if let Some(bands) = Bands::new(self, &token) {
-            return Ok(ImageSource {
-                asset: self.clone(),
-                layout: bands.layout,
-                bands: Some(bands),
-                retry_scratch: None,
-                token: Some(token),
-                decoded: None,
-            });
-        }
-        let storage = |s: &Samples<OwnedStream>| {
-            let channels = s
-                .color_space
-                .as_ref()
-                .map_or(3, |cs| usize::from(cs.num_components()));
-            let params = super::decode::image_params(s, hint);
-            let (width, height, channels, working) = s
-                .stream
-                .get()
-                .and_then(|stream| stream.image_working_set(&params))
-                .unwrap_or((s.width, s.height, channels, 0));
-            let pixels = (width as usize).saturating_mul(height as usize);
-            let native_row = (width as usize)
-                .saturating_mul(channels)
-                .saturating_mul(usize::from(s.bpc.unwrap_or(8)))
-                .div_ceil(8);
-            let gray = s.kind != ImageKind::Image
-                || s.color_space.as_ref().is_some_and(|cs| {
-                    cs.to_luma(&mut []).is_some()
-                        && s.transfer_function
-                            .as_ref()
-                            .is_none_or(|tf| matches!(tf, ActiveTransferFunction::Single(_)))
+        let band_budget = std::cell::Cell::new(0);
+        match Bands::new(self, &token, hint, &|bytes| {
+            record_approved(&band_budget, bytes, fits(bytes))
+        }) {
+            Ok(bands) => {
+                return Ok(ImageSource {
+                    asset: self.clone(),
+                    layout: bands.layout,
+                    bands: Some(bands),
+                    band_budget: band_budget.get(),
+                    hint,
+                    retry_scratch: None,
+                    token: Some(token),
+                    decoded: None,
                 });
-            let output = pixels.saturating_mul(if gray { 1 } else { 3 });
-            native_row
-                .saturating_mul(height as usize)
-                .saturating_add(output)
-                .saturating_add(working)
-                .saturating_add(if s.key.is_some() || s.in_data != 0 {
-                    pixels
-                } else {
-                    0
-                })
-        };
-        let bytes = storage(obj).saturating_add(obj.mask.as_deref().map_or(0, storage));
+            }
+            Err(RequestError::Failed) => {}
+            Err(error) => return Err(error),
+        }
+        let (color, color_input) = whole_storage(obj, hint, 0, &fits)?;
+        let (mask, mask_input) = obj
+            .mask
+            .as_deref()
+            .map_or(Ok((0, CodecInput::Stream)), |m| {
+                whole_storage(m, hint, color_input.input_bytes(), &fits)
+            })?;
+        let bytes = color.saturating_add(mask);
         if !fits(bytes) {
             return Err(RequestError::Budget);
         }
         let stencil = obj.kind == ImageKind::StencilMask;
         let decoded = if stencil {
-            let d = super::decode::decode_mask(obj, hint).ok_or(RequestError::Failed)?;
+            let d =
+                super::decode::decode_mask(obj, hint, &color_input).ok_or(RequestError::Failed)?;
             Decoded::new(
                 ImageData::Luma(d.luma),
                 None,
@@ -143,7 +127,8 @@ impl ImageAsset {
                 d.tail.texel,
             )
         } else {
-            let d = super::decode::decode_image(obj, hint).ok_or(RequestError::Failed)?;
+            let d = super::decode::decode_image(obj, hint, &color_input, &mask_input)
+                .ok_or(RequestError::Failed)?;
             Decoded::new(
                 d.image,
                 d.alpha,
@@ -159,12 +144,72 @@ impl ImageAsset {
         Ok(ImageSource {
             asset: self.clone(),
             bands: None,
+            band_budget: 0,
+            hint,
             retry_scratch: None,
             token: None,
             layout,
             decoded: Some(decoded),
         })
     }
+}
+
+fn whole_storage<'a>(
+    s: &'a Samples<OwnedStream>,
+    hint: Option<(u32, u32)>,
+    held: usize,
+    fits: &dyn Fn(usize) -> bool,
+) -> Result<(usize, CodecInput<'a>), RequestError> {
+    let channels = s
+        .color_space
+        .as_ref()
+        .map_or(3, |cs| usize::from(cs.num_components()));
+    let params = super::decode::image_params(s, hint);
+    let remaining = |n: usize| fits(held.saturating_add(n));
+    let input = match s
+        .stream
+        .get()
+        .map(|stream| stream.prepare_image(&params, &remaining))
+    {
+        Some(Ok(Some(image))) => CodecInput::Prepared(image),
+        Some(Err(e @ (DecodeFailure::Budget | DecodeFailure::Cancelled))) => return Err(e.into()),
+        Some(Err(e)) => CodecInput::Failed(e),
+        _ => CodecInput::Stream,
+    };
+    let estimate = match &input {
+        CodecInput::Prepared(img) => Some(img.working_set(&remaining)),
+        _ => None,
+    };
+    let (width, height, channels, working) = match estimate {
+        Some(Ok(info)) => info,
+        None | Some(Err(DecodeFailure::ImageDecode)) => {
+            (s.width, s.height, channels, input.input_bytes())
+        }
+        Some(Err(error)) => return Err(error.into()),
+    };
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let native_row = (width as usize)
+        .saturating_mul(channels)
+        .saturating_mul(usize::from(s.bpc.unwrap_or(8)))
+        .div_ceil(8);
+    let gray = s.kind != ImageKind::Image
+        || s.color_space.as_ref().is_some_and(|cs| {
+            cs.to_luma(&mut []).is_some()
+                && s.transfer_function
+                    .as_ref()
+                    .is_none_or(|tf| matches!(tf, ActiveTransferFunction::Single(_)))
+        });
+    let output = pixels.saturating_mul(if gray { 1 } else { 3 });
+    let bytes = native_row
+        .saturating_mul(height as usize)
+        .saturating_add(output)
+        .saturating_add(working)
+        .saturating_add(if s.key.is_some() || s.in_data != 0 {
+            pixels
+        } else {
+            0
+        });
+    Ok((bytes, input))
 }
 
 /// The planes an image is drawn from. Each covers the image's whole pixel grid.
@@ -302,11 +347,23 @@ pub enum RequestError {
     Failed,
 }
 
+impl From<DecodeFailure> for RequestError {
+    fn from(error: DecodeFailure) -> Self {
+        match error {
+            DecodeFailure::Cancelled => Self::Cancelled,
+            DecodeFailure::Budget => Self::Budget,
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// An image opened for requests (see [`ImageAsset::open`]).
 pub struct ImageSource {
     layout: ImageLayout,
     asset: ImageAsset,
     bands: Option<Bands>,
+    band_budget: usize,
+    hint: Option<(u32, u32)>,
     retry_scratch: Option<Box<[[Option<bands::NativeLayout>; 2]; 2]>>,
     token: Option<Arc<std::sync::atomic::AtomicBool>>,
     decoded: Option<Decoded>,
@@ -333,6 +390,11 @@ impl ImageSource {
         self.bands.as_ref().map_or(0, Bands::retained_bytes)
     }
 
+    /// Bytes currently held on disk in rolled band spools.
+    pub fn spooled_bytes(&self) -> u64 {
+        self.bands.as_ref().map_or(0, Bands::spooled_bytes)
+    }
+
     /// Sizes a request window from its decoder layout and resampling grid.
     pub fn request_scratch(
         &self,
@@ -353,6 +415,11 @@ impl ImageSource {
                     .map(|layouts| layouts[plane as usize])
             })
             .unwrap_or([None; 2]);
+        let reopening = if self.bands.is_none() {
+            self.band_budget
+        } else {
+            0
+        };
         Ok(move |window: [u32; 4]| {
             if window[0] >= window[2]
                 || window[1] >= window[3]
@@ -362,6 +429,13 @@ impl ImageSource {
                 return usize::MAX;
             }
             let mapped = crate::area_texels((p.width, p.height), grid, window);
+            let decoder = native
+                .iter()
+                .flatten()
+                .fold(0_usize, |sum, n| {
+                    sum.saturating_add(n.decoder_bytes(mapped[1]))
+                })
+                .max(reopening);
             let columns = (mapped[2] - mapped[0]) as usize;
             let width = (window[2] - window[0]) as usize;
             let height = (window[3] - window[1]) as usize;
@@ -370,12 +444,10 @@ impl ImageSource {
             let output = width.saturating_mul(height).saturating_mul(
                 p.format.with_alpha().channels() + if p.format.has_alpha() { 0 } else { c },
             );
-            native
-                .iter()
-                .flatten()
-                .fold(output.saturating_add(area), |sum, n| {
-                    sum.saturating_add(n.bytes(mapped))
-                })
+            native.iter().flatten().fold(
+                output.saturating_add(area).saturating_add(decoder),
+                |sum, n| sum.saturating_add(n.bytes(mapped)),
+            )
         })
     }
 
@@ -419,10 +491,12 @@ impl ImageSource {
                     return Err(RequestError::Cancelled);
                 }
                 if self.bands.is_none() {
-                    self.bands = Bands::new(
+                    self.bands = Some(Bands::new(
                         &self.asset,
                         self.token.as_ref().ok_or(RequestError::Failed)?,
-                    );
+                        self.hint,
+                        &|bytes| bytes <= self.band_budget,
+                    )?);
                 }
                 let bands = self.bands.as_mut().ok_or(RequestError::Failed)?;
                 let end = y
@@ -488,6 +562,13 @@ impl ImageSource {
             bytes_inflated,
         })
     }
+}
+
+fn record_approved(limit: &std::cell::Cell<usize>, candidate: usize, approved: bool) -> bool {
+    if approved {
+        limit.set(limit.get().max(candidate));
+    }
+    approved
 }
 
 /// Polls `cancel` every this many rows.

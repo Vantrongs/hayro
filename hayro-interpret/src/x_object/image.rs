@@ -1,5 +1,5 @@
 pub(crate) mod samples;
-use super::decode::{DecodedImage, DecodedMask, decode_image, decode_mask};
+use super::decode::{CodecInput, DecodedImage, DecodedMask, decode_image, decode_mask};
 use crate::WarningSinkFn;
 use crate::cache::Cache;
 use crate::color::ColorSpace;
@@ -208,6 +208,7 @@ impl<'a> ImageXObject<'a> {
         decode_mask(
             &samples::Samples::read(self, &Clone::clone),
             target_dimension,
+            &CodecInput::Stream,
         )
     }
 
@@ -222,6 +223,8 @@ impl<'a> ImageXObject<'a> {
         decode_image(
             &samples::Samples::read(self, &Clone::clone),
             target_dimension,
+            &CodecInput::Stream,
+            &CodecInput::Stream,
         )
     }
 

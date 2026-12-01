@@ -179,6 +179,7 @@ pub(crate) mod lzw {
     pub(in crate::filter) struct Table {
         early_change: bool,
         entries: Vec<Option<Vec<u8>>>,
+        payload_bytes: usize,
     }
 
     impl Table {
@@ -191,6 +192,7 @@ pub(crate) mod lzw {
             Self {
                 early_change,
                 entries,
+                payload_bytes: 256,
             }
         }
 
@@ -198,6 +200,7 @@ pub(crate) mod lzw {
             if self.entries.len() >= MAX_ENTRIES {
                 None
             } else {
+                self.payload_bytes += entry.capacity();
                 self.entries.push(Some(entry));
                 self.entries.last()?.as_ref().map(|v| &**v)
             }
@@ -218,16 +221,11 @@ pub(crate) mod lzw {
 
         pub(in crate::filter) fn clear(&mut self) {
             self.entries.truncate(INITIAL_SIZE as usize);
+            self.payload_bytes = 256;
         }
 
         pub(in crate::filter) fn retained_bytes(&self) -> usize {
-            self.entries.capacity() * size_of::<Option<Vec<u8>>>()
-                + self
-                    .entries
-                    .iter()
-                    .flatten()
-                    .map(Vec::capacity)
-                    .sum::<usize>()
+            self.entries.capacity() * size_of::<Option<Vec<u8>>>() + self.payload_bytes
         }
 
         pub(in crate::filter) fn size(&self) -> usize {
