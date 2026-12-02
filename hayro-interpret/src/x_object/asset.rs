@@ -43,6 +43,11 @@ impl ImageAsset {
         self.0.samples.height
     }
 
+    /// The declared pixel grid of an independent mask stream.
+    pub fn mask_size(&self) -> Option<(u32, u32)> {
+        self.0.samples.mask.as_ref().map(|m| (m.width, m.height))
+    }
+
     /// Identifies what the asset decodes to, as
     /// [`RasterImage::pixels_key`](crate::RasterImage::pixels_key): two assets with the
     /// same key decode alike.

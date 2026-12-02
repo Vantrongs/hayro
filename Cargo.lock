@@ -548,7 +548,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.5.0"
-source = "git+https://github.com/Vantrongs/vello?rev=76e101eb0225938f3d37a4b42b6504415e909992#76e101eb0225938f3d37a4b42b6504415e909992"
+source = "git+https://github.com/Vantrongs/vello?rev=d2273673010125cb3998d3b609ea3e6478fa9614#d2273673010125cb3998d3b609ea3e6478fa9614"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -1973,7 +1973,7 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.4.0"
-source = "git+https://github.com/Vantrongs/vello?rev=76e101eb0225938f3d37a4b42b6504415e909992#76e101eb0225938f3d37a4b42b6504415e909992"
+source = "git+https://github.com/Vantrongs/vello?rev=d2273673010125cb3998d3b609ea3e6478fa9614#d2273673010125cb3998d3b609ea3e6478fa9614"
 dependencies = [
  "arrayvec",
  "bytemuck",
@@ -1990,7 +1990,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.4.0"
-source = "git+https://github.com/Vantrongs/vello?rev=76e101eb0225938f3d37a4b42b6504415e909992#76e101eb0225938f3d37a4b42b6504415e909992"
+source = "git+https://github.com/Vantrongs/vello?rev=d2273673010125cb3998d3b609ea3e6478fa9614#d2273673010125cb3998d3b609ea3e6478fa9614"
 dependencies = [
  "bytemuck",
  "fearless_simd",

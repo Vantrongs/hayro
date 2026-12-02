@@ -229,6 +229,14 @@ impl<'a> JpegRows<'a> {
         self.owned_input_bytes.saturating_add(self.workspace)
     }
 
+    /// Coded pixels per reduced-IDCT output sample on each axis.
+    pub fn sample_pitch(&self) -> u32 {
+        self.decoder
+            .options()
+            .jpeg_get_scale()
+            .map_or(1, |s| s.denominator() as u32)
+    }
+
     /// Frame dimensions after PDF dictionary repair and before scaling.
     pub fn coded_dimensions(&self) -> (u32, u32) {
         let (width, height) = self.decoder.dimensions().unwrap();

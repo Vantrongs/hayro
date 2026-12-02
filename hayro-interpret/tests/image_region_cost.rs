@@ -321,6 +321,21 @@ fn large_progressive_image_reaches_the_final_row_with_a_strip_budget() {
 }
 
 #[test]
+fn reduced_jpx_samples_span_the_declared_image() {
+    let image = asset(
+        "/Width 128 /Height 96 /BPC 8 /Filter /JPXDecode",
+        include_bytes!("../../hayro-jpeg2000/tests/streams/codestream_levels_8.j2k"),
+    );
+    let source = image.open(Some((32, 24))).unwrap();
+    let plane = source.layout().image;
+    assert!(plane.width < 128 && plane.height < 96);
+    assert_eq!(
+        plane.to_image,
+        (128. / f64::from(plane.width), 96. / f64::from(plane.height))
+    );
+}
+
+#[test]
 fn scaled_progressive_crop_matches_pixels_and_drawing_extent() {
     let image = asset(
         "/Width 65 /Height 67 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
@@ -346,8 +361,7 @@ fn scaled_progressive_crop_matches_pixels_and_drawing_extent() {
             .copied()
             .collect();
         assert_eq!(crop.data, expected);
-        let scale =
-            kurbo::Affine::scale_non_uniform(65. / f64::from(grid.0), 67. / f64::from(grid.1));
+        let scale = kurbo::Affine::scale(f64::from(denominator));
         assert_eq!(crop.to_image, scale * kurbo::Affine::translate((1., 2.)));
     }
 }

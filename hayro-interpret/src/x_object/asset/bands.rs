@@ -195,14 +195,25 @@ impl Bands {
                 cs.convert_values(values, &mut rgb);
                 rgb
             });
+        let to_image = reader.with_dependent(|_, r| match r {
+            Producer::Jpeg(jpeg) => {
+                let pitch = f64::from(jpeg.sample_pitch());
+                let (coded_width, coded_height) = jpeg.coded_dimensions();
+                (
+                    pitch * f64::from(obj.width) / f64::from(coded_width),
+                    pitch * f64::from(obj.height) / f64::from(coded_height),
+                )
+            }
+            _ => (
+                f64::from(obj.width) / f64::from(width),
+                f64::from(obj.height) / f64::from(height),
+            ),
+        });
         let mut layout = ImageLayout {
             image: PlaneLayout {
                 width,
                 height,
-                to_image: (
-                    f64::from(obj.width) / f64::from(width),
-                    f64::from(obj.height) / f64::from(height),
-                ),
+                to_image,
                 interpolate: obj.interpolate,
                 format: match (obj.kind, gray, keyed && mask.is_none()) {
                     (ImageKind::Image, true, true) => PixelFormat::LumaAlpha,
@@ -776,10 +787,12 @@ mod tests {
                 let mut source = asset.open(Some(grid)).unwrap();
                 let layout = source.layout().image;
                 assert_eq!((layout.width, layout.height), grid);
-                assert_eq!(
-                    layout.to_image,
-                    (65. / f64::from(grid.0), f64::from(h) / f64::from(grid.1))
-                );
+                let pitch = f64::from(denominator);
+                assert_eq!(layout.to_image, (pitch, pitch));
+                for (bins, declared) in [(grid.0, 65), (grid.1, h)] {
+                    assert!((bins - 1) * denominator < declared);
+                    assert!(declared <= bins * denominator);
+                }
                 let result = source
                     .request(&ImageRequest {
                         plane: Plane::Image,

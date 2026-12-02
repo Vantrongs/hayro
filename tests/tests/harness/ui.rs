@@ -324,7 +324,7 @@ impl Ui {
         .unwrap();
 
         if let Some(report) = report {
-            writeln!(out, "{} file://{}", dim("report:"), report.display()).unwrap();
+            writeln!(out, "{} {}", dim("report:"), report.display()).unwrap();
         }
 
         if !failed.is_empty() && failed.len() <= 20 {
