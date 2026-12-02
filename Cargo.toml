@@ -129,5 +129,5 @@ overflow-checks = true
 [patch.crates-io]
 pdf-writer = { git = "https://github.com/Vantrongs/pdf-writer", rev = "3bac7d8da8103978ad4d6bd555abbbe191a7845f" }
 zune-core = { git = "https://github.com/Vantrongs/zune-image", rev = "dd210f3d8bece3bc1889daea95a5f4e3d9a44c57" }
-vello_cpu = { git = "https://github.com/Vantrongs/vello", rev = "d2273673010125cb3998d3b609ea3e6478fa9614" }
-vello_common = { git = "https://github.com/Vantrongs/vello", rev = "d2273673010125cb3998d3b609ea3e6478fa9614" }
+vello_cpu = { git = "https://github.com/Vantrongs/vello", rev = "1713911740194b0efcbb5d17c6ff26d00ac71442" }
+vello_common = { git = "https://github.com/Vantrongs/vello", rev = "1713911740194b0efcbb5d17c6ff26d00ac71442" }
