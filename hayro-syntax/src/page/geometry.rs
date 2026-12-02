@@ -69,7 +69,7 @@ pub(super) fn visible_geometry(
     if infinite(visible) || !size_pt.0.is_finite() || !size_pt.1.is_finite() {
         return Err(GeometryError::Unbounded);
     }
-    if rotation % 180 != 0 {
+    if !rotation.is_multiple_of(180) {
         core::mem::swap(&mut size_pt.0, &mut size_pt.1);
     }
     Ok(VisibleGeometry {

@@ -27,7 +27,7 @@ pub(crate) struct Type0Font {
     dw2: (f32, f32),
     widths: Widths<f32>,
     encoding: CMap,
-    to_unicode: Option<CMap>,
+    to_unicode: Option<crate::UnicodeMap>,
     widths2: Widths<[f32; 3]>,
     cid_to_gid_map: CidToGIdMap,
     postscript_name: Option<String>,
@@ -39,7 +39,18 @@ pub(crate) struct Type0Font {
 impl Type0Font {
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
         let cmap_resolver = loader.cmap_resolver;
-        let cmap = read_encoding(&dict.get::<Object<'_>>(ENCODING)?, cmap_resolver)?;
+        let cmap = dict
+            .get::<Object<'_>>(ENCODING)
+            .and_then(|object| read_encoding(&object, cmap_resolver));
+        if cmap.is_none()
+            && let Some(evidence) = dict.xref().evidence()
+        {
+            evidence.record(
+                dict.obj_id(),
+                hayro_syntax::evidence::ReadIssue::MissingCMap,
+            );
+        }
+        let cmap = cmap?;
 
         let horizontal = cmap.metadata().writing_mode != Some(WritingMode::Vertical);
 
@@ -76,6 +87,12 @@ impl Type0Font {
                 }
             };
 
+        if fallback && let Some(evidence) = dict.xref().evidence() {
+            evidence.record(
+                dict.obj_id(),
+                hayro_syntax::evidence::ReadIssue::MissingFont,
+            );
+        }
         let default_width = descendant_font.get::<f32>(DW).unwrap_or(1000.0);
         let dw2 = descendant_font
             .get::<[f32; 2]>(DW2)
@@ -102,7 +119,7 @@ impl Type0Font {
         {
             let resolver = cmap_resolver.clone();
             if let Some(ucs2_cmap) = CMap::parse(data, move |n| (resolver)(n)) {
-                to_unicode = Some(ucs2_cmap);
+                to_unicode = Some(crate::UnicodeMap::inferred(ucs2_cmap));
                 to_unicode_is_cid_indexed = true;
             }
         }
@@ -280,7 +297,7 @@ impl Type0Font {
         self.horizontal
     }
 
-    pub(crate) fn read_code(&self, bytes: &[u8], offset: usize) -> (u32, usize) {
+    pub(crate) fn read_code(&self, bytes: &[u8], offset: usize) -> Option<(u32, usize)> {
         let mut code = 0_u32;
         let remaining = bytes.len() - offset;
 
@@ -288,11 +305,11 @@ impl Type0Font {
             code = (code << 8) | bytes[offset + n] as u32;
 
             if self.encoding.lookup_cid_code(code, (n + 1) as u8).is_some() {
-                return (code, n + 1);
+                return Some((code, n + 1));
             }
         }
 
-        (0, 1)
+        None
     }
 
     pub(crate) fn origin_displacement(&self, code: u32) -> Vec2 {

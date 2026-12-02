@@ -393,7 +393,7 @@ impl EncodedShadingPattern {
         {
             return self
                 .sample_texture_metered(bbox, scale, &mut Unmetered, |row| {
-                    row.iter().copied().for_each(&mut f)
+                    row.iter().copied().for_each(&mut f);
                 })
                 .expect("unmetered");
         }

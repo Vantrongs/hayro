@@ -645,7 +645,7 @@ impl Bands {
     }
 
     pub(super) fn scratch_layout(&self, plane: Plane, fresh: bool) -> [Option<NativeLayout>; 2] {
-        let native = |b: &Bands| {
+        let native = |b: &Self| {
             let finished = b
                 .reader
                 .with_dependent(|_, r| matches!(r, Producer::Finished));

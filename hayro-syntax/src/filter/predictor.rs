@@ -32,20 +32,46 @@ pub(super) fn early_change(params: &Dict<'_>) -> bool {
 
 impl Rows {
     pub(super) fn read(params: &Dict<'_>) -> Result<Option<Self>, ()> {
-        let method = integer(params, PREDICTOR, 1).ok_or(())?;
-        if !matches!(method, 2 | 10..=15) {
+        Self::from_params(params, false)
+    }
+
+    pub(super) fn from_params(params: &Dict<'_>, framing: bool) -> Result<Option<Self>, ()> {
+        let value = |key: &[u8], default| {
+            if framing && params.contains_key(key) {
+                let n = params
+                    .get::<Number>(key)
+                    .filter(|n| n.is_integer())
+                    .ok_or(())?;
+                i32::try_from(n.as_i64()).map_err(|_| ())
+            } else {
+                integer(params, key, default).ok_or(())
+            }
+        };
+        let method = value(PREDICTOR, 1)?;
+        if !matches!(method, 2 | 10..=15) && !framing {
             return Ok(None);
         }
-        let positive = |key, default| {
-            integer(params, key, default)
-                .map(|value| if value < 1 { default } else { value } as usize)
-                .ok_or(())
+        if framing && !matches!(method, 1 | 2 | 10..=15) {
+            return Err(());
+        }
+        let positive = |key: &[u8], default| {
+            let n = value(key, default)?;
+            if n > 0 {
+                Ok(n as usize)
+            } else if framing {
+                Err(())
+            } else {
+                Ok(default as usize)
+            }
         };
         let colors = positive(COLORS, 1)?;
         let bpc = positive(BITS_PER_COMPONENT, 8)?;
         let columns = positive(COLUMNS, 1)?;
         if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
             return Err(());
+        }
+        if method == 1 {
+            return Ok(None);
         }
         let width = colors
             .checked_mul(bpc)

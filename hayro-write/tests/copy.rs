@@ -263,11 +263,7 @@ fn crypt_filters_are_left_out_of_the_copy() {
     );
 }
 
-/// A /Crypt filter left out of a copy takes its parameters with it, however the
-/// filters and their parameters are written: each filter kept is read with the
-/// parameters it was read with in the source, as `PyMuPDF` 1.28.2 reads them (an
-/// entry of the filters that names none keeps its place; `/DP` is read before
-/// `/DecodeParms`).
+/// Each retained filter keeps the parameters at its position in the source array.
 #[test]
 fn crypt_filters_are_left_out_with_the_parameters_in_their_places() {
     const CONTENT: &[u8] = b"0 0 10 10 re f";
@@ -276,18 +272,33 @@ fn crypt_filters_are_left_out_with_the_parameters_in_their_places() {
     let data = fixtures::stored_zlib(&rows, 64);
     let predictor = "<< /Predictor 12 /Columns 7 >>";
     let forms = [
-        format!("/Filter [null /Crypt /FlateDecode] /DP [null null {predictor}]"),
-        format!("/Filter [null /Crypt /FlateDecode] /DecodeParms [null null {predictor}]"),
-        format!(
-            "/Filter [/Crypt null /FlateDecode] /DP [<< /Name /Identity >> null {predictor}] \
-             /DecodeParms [<< /Predictor 1 >>]"
+        (
+            format!("/Filter [null /Crypt /FlateDecode] /DP [null null {predictor}]"),
+            rows.as_slice(),
         ),
-        "/Filter [/Crypt /FlateDecode] /DecodeParms 9 0 R".to_string(),
-        "/Filter [/Crypt 1 /FlateDecode] /DP [null 10 0 R 10 0 R]".to_string(),
+        (
+            format!("/Filter [null /Crypt /FlateDecode] /DecodeParms [null null {predictor}]"),
+            CONTENT,
+        ),
+        (
+            format!(
+                "/Filter [/Crypt null /FlateDecode] /DP [<< /Name /Identity >> null {predictor}] \
+             /DecodeParms [<< /Predictor 1 >>]"
+            ),
+            rows.as_slice(),
+        ),
+        (
+            "/Filter [/Crypt /FlateDecode] /DecodeParms 9 0 R /DP 9 0 R".to_string(),
+            CONTENT,
+        ),
+        (
+            "/Filter [/Crypt 1 /FlateDecode] /DecodeParms [null 10 0 R 10 0 R]".to_string(),
+            CONTENT,
+        ),
     ];
     let mut objects: Vec<Vec<u8>> = forms
         .iter()
-        .map(|entries| {
+        .map(|(entries, _)| {
             fixtures::stream(
                 &format!("/Type /XObject /Subtype /Form /BBox [0 0 9 9] {entries}"),
                 &data,
@@ -305,28 +316,33 @@ fn crypt_filters_are_left_out_with_the_parameters_in_their_places() {
         objects,
     ))
     .unwrap();
-    for number in 4..4 + forms.len() as u32 {
+    for (number, (entries, expected)) in (4..).zip(&forms) {
         let stream: Stream<'_> = source.xref().get(ObjRef::new(number, 0).into()).unwrap();
-        assert_eq!(
-            stream.decoded().unwrap().as_ref(),
-            CONTENT,
-            "source {number}"
-        );
+        assert_eq!(stream.decoded().unwrap().as_ref(), *expected, "{entries}");
     }
     let result = run(&source, &[ExtractionQuery::new_page(0)]).unwrap();
     let copy = reread(&result);
     let text = String::from_utf8_lossy(result.chunk.as_bytes()).into_owned();
     assert!(!text.contains("Crypt"), "{text}");
-    assert!(!text.contains("/DP"), "{text}");
     let x_objects = copied_dict(&copy, result.root_refs[0].unwrap())
         .get::<Dict<'_>>(b"Resources")
         .and_then(|r| r.get::<Dict<'_>>(b"XObject"))
         .expect("the copy draws the forms");
-    for (i, entries) in forms.iter().enumerate() {
+    for (i, (entries, expected)) in forms.iter().enumerate() {
         let form = x_objects
             .get::<Stream<'_>>(format!("X{i}").as_bytes())
             .expect("a copied form");
-        assert_eq!(form.decoded().unwrap().as_ref(), CONTENT, "{entries}");
+        assert_eq!(form.decoded().unwrap().as_ref(), *expected, "{entries}");
+        let dp = form.dict().get::<Array<'_>>(b"DP");
+        assert_eq!(dp.is_some(), entries.contains("/DP"), "{entries}");
+        if let Some(dp) = dp {
+            let mut params = dp.written().collect::<Vec<_>>();
+            assert_eq!(params.len(), form.filter_entries().entries().len());
+            assert!(
+                matches!(params.pop(), Some(Written::Dict(d)) if d.get::<i32>(b"Predictor") == Some(12))
+            );
+            assert!(params.iter().all(|p| matches!(p, Written::Null)));
+        }
     }
 }
 

@@ -34,7 +34,7 @@ fn object_3(pdf: &Pdf) -> Stream<'_> {
 #[test]
 fn predictor_parameters_use_the_written_integer_at_the_filter_position() {
     let pdf = stream_file(
-        "/Filter [null /Crypt /FlateDecode] /DP [null null << /Predictor 12 /Colors 4294967297 /Columns 3 >>]",
+        "/Filter [null /Crypt /FlateDecode] /DecodeParms [null null << /Predictor 12 /Colors 4294967297 /Columns 3 >>]",
         &stored_zlib(&[1, 10, 2, 3], 8),
     );
     let stream = object_3(&pdf);

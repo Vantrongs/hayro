@@ -163,6 +163,7 @@ pub(crate) fn skip_white_spaces_and_comments_in(r: &mut Reader<'_>, ends: &impl 
 #[derive(Clone, Debug)]
 struct ReaderContextData<'a> {
     xref: &'a XRef,
+    attempt: Option<crate::evidence::Evidence>,
     in_content_stream: bool,
     in_object_stream: bool,
     obj_number: Option<ObjectIdentifier>,
@@ -186,6 +187,7 @@ impl<'a> ReaderContext<'a> {
     pub(crate) fn new(xref: &'a XRef, in_content_stream: bool) -> Self {
         Self(ReaderContextInner::Shared(Arc::new(ReaderContextData {
             xref,
+            attempt: None,
             in_content_stream,
             obj_number: None,
             lookup_id: None,
@@ -194,6 +196,26 @@ impl<'a> ReaderContext<'a> {
             cut: None,
             parent_chain: smallvec![],
         })))
+    }
+
+    pub(crate) fn bootstrap(attempt: Option<&crate::evidence::Evidence>) -> Self {
+        let Some(attempt) = attempt else {
+            return Self::dummy();
+        };
+        let mut ctx = Self::new(XRef::dummy(), false);
+        if let ReaderContextInner::Shared(inner) = &mut ctx.0 {
+            Arc::make_mut(inner).attempt = Some(attempt.clone());
+        }
+        ctx
+    }
+
+    pub(crate) fn evidence(&self) -> Option<&crate::evidence::Evidence> {
+        match &self.0 {
+            ReaderContextInner::Shared(inner) => {
+                inner.attempt.as_ref().or_else(|| inner.xref.evidence())
+            }
+            _ => None,
+        }
     }
 
     pub fn dummy() -> Self {

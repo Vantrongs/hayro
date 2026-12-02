@@ -6,7 +6,7 @@ use hayro_syntax::object::dict::keys::{
     AF, DECODE_PARMS, DP, FILTER, LAST_MODIFIED, LENGTH, METADATA, OPI, PIECE_INFO, PT_DATA, REF,
     STRUCT_PARENT, STRUCT_PARENTS,
 };
-use hayro_syntax::object::{MaybeRef, ObjectIdentifier, Stream, Written};
+use hayro_syntax::object::{Array, MaybeRef, ObjectIdentifier, Stream, Written};
 use hayro_syntax::object::{Object, dict};
 use pdf_writer::{Chunk, Dict, Finish, NumberToken, Obj, Ref};
 use std::hash::BuildHasher;
@@ -195,6 +195,14 @@ pub(crate) fn write_stream_dict(
         write(&entry.written, out.push(), ctx);
     }
     out.finish();
+    if let Some(params) = hayro_dict.get::<Array<'_>>(DP) {
+        let mut out = pdf_dict.insert(pdf_writer::Name(DP)).array();
+        for (entry, param) in filters.entries().zip(params.written()) {
+            if entry.filter != Some(Filter::Crypt) {
+                write(&param, out.push(), ctx);
+            }
+        }
+    }
     if kept().any(|e| e.params_written.is_some()) {
         let mut out = pdf_dict.insert(pdf_writer::Name(DECODE_PARMS)).array();
         for entry in kept() {

@@ -91,6 +91,10 @@ impl<'a> Dict<'a> {
         self.offsets().len()
     }
 
+    pub(super) fn is_inline_image(&self) -> bool {
+        matches!(&self.0, Inner::Some(repr) if repr.start.is_none())
+    }
+
     /// Return whether the dictionary is empty.
     pub fn is_empty(&self) -> bool {
         self.offsets().is_empty()

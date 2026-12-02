@@ -1,4 +1,5 @@
 use crate::GlyphId;
+use crate::UnicodeMap;
 use crate::program::FontProgram;
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
 use crate::true_type::{Width, read_encoding, read_widths};
@@ -6,14 +7,14 @@ use crate::{
     Encoding, FallbackFontQuery, glyph_name_to_unicode, normalized_glyph_name, read_to_unicode,
 };
 use crate::{FontLoader, ProgramLoader};
-use hayro_cmap::{BfString, CMap};
+use hayro_cmap::BfString;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::{FONT_DESC, FONT_FILE, FONT_FILE3};
 use rustc_hash::FxHashMap;
 
 #[derive(Debug)]
-pub(crate) struct Type1Font(Kind, Option<CMap>);
+pub(crate) struct Type1Font(Kind, Option<UnicodeMap>);
 
 impl Type1Font {
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {

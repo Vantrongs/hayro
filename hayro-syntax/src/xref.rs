@@ -49,10 +49,21 @@ pub(crate) enum XRefError {
 pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefError> {
     let mut xref_map = Map::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
-    let trailer =
-        populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map).ok_or(XRefError::Unknown)?;
+    let trailer = populate_xref_impl(
+        data.as_ref(),
+        xref_pos,
+        &mut xref_map,
+        data.evidence.as_ref(),
+    )
+    .ok_or(XRefError::Unknown)?;
 
-    xref_map.retain(|_, entry| *entry != EntryType::Normal(0));
+    xref_map.retain(|id, entry| {
+        let keep = *entry != EntryType::Normal(0);
+        if !keep && let Some(evidence) = &data.evidence {
+            evidence.record(Some(*id), crate::evidence::ReadIssue::MissingObject);
+        }
+        keep
+    });
 
     XRef::new(
         data.clone(),
@@ -90,7 +101,7 @@ fn scan_table<'a>(
     fallback_xref_map_inner(
         data,
         &ends,
-        ReaderContext::dummy(),
+        ReaderContext::bootstrap(data.evidence.as_ref()),
         true,
         password,
         broken,
@@ -206,7 +217,7 @@ fn fallback_xref_map_inner<'a>(
                                 ends,
                                 &mut next_endstream,
                             )
-                            && let Ok(data) = stream.decoded_data()
+                            && let Ok(data) = stream.structural_data()
                             && let Some(offsets) = ObjectStream::read_offsets(&stream, &data)
                         {
                             for (idx, (obj_num, offset)) in offsets.into_iter().enumerate() {
@@ -459,6 +470,11 @@ impl XRef {
         } else {
             (original, None)
         };
+        if let Some(evidence) = &data.evidence {
+            for id in map.broken.keys() {
+                evidence.record(Some(*id), crate::evidence::ReadIssue::MissingObject);
+            }
+        }
         let input = trailer.unwrap_or(input);
         // The trailer can only be resolved once the xref exists.
         let trailer_data = TrailerData::dummy();
@@ -637,6 +653,11 @@ impl XRef {
         }
     }
 
+    /// The cumulative evidence for an instrumented document.
+    pub fn evidence(&self) -> Option<&crate::evidence::Evidence> {
+        self.storage()?.get().evidence.as_ref()
+    }
+
     /// Reads the value with each number in its source spelling.
     pub fn written(&self, id: ObjectIdentifier) -> Option<Written<'_>> {
         self.get_with(id, &ReaderContext::new(self, false))
@@ -659,6 +680,9 @@ impl XRef {
     /// Replays the loss of a cached computation.
     pub fn note(&self, lost: Lost) {
         if let Inner::Some(r) = &self.0 {
+            if let (Some(id), Some(evidence)) = (lost, &r.data.get().evidence) {
+                evidence.record(Some(id), crate::evidence::ReadIssue::MissingObject);
+            }
             r.data.watched.note(lost);
         }
     }
@@ -941,6 +965,11 @@ impl MapRepr {
                 }
             }
         }
+        if let Some(evidence) = &data.evidence {
+            for id in self.xref_map.keys().filter(|id| !rebuilt.contains_key(id)) {
+                evidence.record(Some(*id), crate::evidence::ReadIssue::MissingObject);
+            }
+        }
         (Self::new(rebuilt, true, broken), trailer)
     }
 
@@ -1058,9 +1087,14 @@ impl XRefEntry {
     }
 }
 
-fn populate_xref_impl<'a>(data: &'a [u8], pos: usize, xref_map: &mut XrefMap) -> Option<&'a [u8]> {
+fn populate_xref_impl<'a>(
+    data: &'a [u8],
+    pos: usize,
+    xref_map: &mut XrefMap,
+    attempt: Option<&crate::evidence::Evidence>,
+) -> Option<&'a [u8]> {
     let mut visited = BTreeMap::new();
-    populate_xref_impl_inner(data, pos, xref_map, &mut visited)
+    populate_xref_impl_inner(data, pos, xref_map, &mut visited, attempt)
 }
 
 const MAX_XREF_SECTIONS: usize = 256;
@@ -1075,6 +1109,7 @@ fn populate_xref_impl_inner<'a>(
     pos: usize,
     xref_map: &mut XrefMap,
     visited: &mut BTreeMap<usize, (usize, SectionState<'a>)>,
+    attempt: Option<&crate::evidence::Evidence>,
 ) -> Option<&'a [u8]> {
     if let Some((&start, (end, state))) = visited.range(..=pos).next_back() {
         if start == pos {
@@ -1098,9 +1133,10 @@ fn populate_xref_impl_inner<'a>(
     let mut reader = Reader::new_with(&data[..limit], pos);
     reader.skip_white_spaces_and_comments();
 
-    let ctx = ReaderContext::dummy();
+    let mut ctx = ReaderContext::bootstrap(attempt);
     let mut section = reader.clone();
-    let stream = if section.read_without_context::<ObjectIdentifier>().is_some() {
+    let stream = if let Some(id) = section.read_without_context::<ObjectIdentifier>() {
+        ctx.set_obj_number(id);
         section.skip_white_spaces_and_comments();
         let (stream, extent) = Stream::read_with_extent(&mut section, &ctx)?;
         if limit < data.len() && extent > limit {
@@ -1120,7 +1156,7 @@ fn populate_xref_impl_inner<'a>(
 
     visited.insert(pos, (end, SectionState::Active));
     if let Some(prev) = trailer.get::<i32>(PREV) {
-        populate_xref_impl_inner(data, prev as usize, xref_map, visited)?;
+        populate_xref_impl_inner(data, prev as usize, xref_map, visited, attempt)?;
     }
 
     if let Some((stream, _)) = &stream {
@@ -1128,7 +1164,7 @@ fn populate_xref_impl_inner<'a>(
     } else {
         // In hybrid files, `XRefStm` entries override `Prev` ones.
         if let Some(xref_stm) = trailer.get::<i32>(XREF_STM) {
-            populate_xref_impl_inner(data, xref_stm as usize, xref_map, visited)?;
+            populate_xref_impl_inner(data, xref_stm as usize, xref_map, visited, attempt)?;
         }
         populate_from_xref_table(&mut reader, xref_map)?;
     }
@@ -1196,7 +1232,7 @@ fn populate_from_xref_stream(stream: &Stream<'_>, insert_map: &mut XrefMap) -> O
         return None;
     }
 
-    let xref_data = stream.decoded_data().ok()?;
+    let xref_data = stream.structural_data().ok()?;
     let mut xref_reader = Reader::new(xref_data.as_ref());
 
     if let Some(arr) = stream.dict().get::<Array<'_>>(INDEX) {
@@ -1225,6 +1261,15 @@ fn populate_from_xref_stream(stream: &Stream<'_>, insert_map: &mut XrefMap) -> O
         )?;
     }
 
+    if let Some(evidence) = stream.dict().ctx().evidence()
+        && !xref_reader.at_end()
+    {
+        evidence.record(
+            stream.dict().ctx().lookup_id(),
+            crate::evidence::ReadIssue::InvalidSamples,
+        );
+        return None;
+    }
     Some(())
 }
 
@@ -1262,8 +1307,11 @@ fn xref_stream_subsection<'a>(
         let f_type = if f1_len == 0 {
             1
         } else {
-            // TODO: Support a first-field width other than 1.
-            xref_reader.read_bytes(1)?[0]
+            let (kind, prefix) = xref_reader.read_bytes(usize::from(f1_len))?.split_last()?;
+            if prefix.iter().any(|&byte| byte != 0) {
+                return None;
+            }
+            *kind
         };
 
         let obj_number = start.checked_add(i)?;
@@ -1369,14 +1417,18 @@ pub(crate) struct ObjectStream {
 
 impl ObjectStream {
     pub(crate) fn new(stream: &Stream<'_>) -> Option<Self> {
-        let data = stream.decoded_data().ok()?.into_owned().into_boxed_slice();
+        let data = stream
+            .structural_data()
+            .ok()?
+            .into_owned()
+            .into_boxed_slice();
         crate::work::bodies(data.len());
         let offsets = Self::read_offsets(stream, &data).unwrap_or_default();
 
         Some(Self {
             data,
             offsets,
-            by_number: Default::default(),
+            by_number: crate::sync::OnceLock::default(),
             next_byte: None,
         })
     }
@@ -1421,7 +1473,7 @@ impl ObjectStream {
             .get_or_init(|| {
                 self.offsets
                     .iter()
-                    .zip(0u32..)
+                    .zip(0_u32..)
                     .map(|(&(n, _), i)| (n, i))
                     .collect()
             })
@@ -1792,7 +1844,7 @@ mod tests {
         let mut xref_map = Map::default();
         let xref_pos = find_last_xref_pos(pdf.as_ref()).unwrap();
         assert_eq!(
-            populate_xref_impl(pdf.as_ref(), xref_pos, &mut xref_map),
+            populate_xref_impl(pdf.as_ref(), xref_pos, &mut xref_map, None),
             None
         );
     }
@@ -1806,9 +1858,11 @@ mod tests {
             let mut sections = BTreeMap::new();
             let mut map = XrefMap::default();
             for pos in [0, 2 * middle, first] {
-                populate_xref_impl_inner(&data, pos, &mut map, &mut sections).unwrap();
+                populate_xref_impl_inner(&data, pos, &mut map, &mut sections, None).unwrap();
             }
-            assert!(populate_xref_impl_inner(&data, second, &mut map, &mut sections).is_none());
+            assert!(
+                populate_xref_impl_inner(&data, second, &mut map, &mut sections, None).is_none()
+            );
         }
     }
 
@@ -1818,7 +1872,9 @@ mod tests {
         let data = [&active[..], b"xref\ntrailer\n<< /Prev 1 >>"].concat();
         let mut sections = BTreeMap::from([(0, (active.len(), SectionState::Active))]);
         let mut map = XrefMap::default();
-        assert!(populate_xref_impl_inner(&data, active.len(), &mut map, &mut sections).is_none());
+        assert!(
+            populate_xref_impl_inner(&data, active.len(), &mut map, &mut sections, None).is_none()
+        );
     }
 
     #[test]
@@ -1831,20 +1887,26 @@ mod tests {
         data.extend(empty.repeat(MAX_XREF_SECTIONS - 1));
         let mut visited = BTreeMap::new();
         let mut map = XrefMap::default();
-        populate_xref_impl_inner(&data, 0, &mut map, &mut visited).unwrap();
-        populate_xref_impl_inner(&data, first.len(), &mut map, &mut visited).unwrap();
+        populate_xref_impl_inner(&data, 0, &mut map, &mut visited, None).unwrap();
+        populate_xref_impl_inner(&data, first.len(), &mut map, &mut visited, None).unwrap();
         for i in 0..MAX_XREF_SECTIONS - 2 {
-            populate_xref_impl_inner(&data, start + i * empty.len(), &mut map, &mut visited)
+            populate_xref_impl_inner(&data, start + i * empty.len(), &mut map, &mut visited, None)
                 .unwrap();
         }
         assert_eq!(
-            populate_xref_impl_inner(&data, 0, &mut map, &mut visited),
+            populate_xref_impl_inner(&data, 0, &mut map, &mut visited, None),
             Some(b"<< /Size 2 >>".as_slice())
         );
         assert_eq!(map[&ObjectIdentifier::new(1, 0)], EntryType::Normal(20));
         assert!(
-            populate_xref_impl_inner(&data, data.len() - empty.len(), &mut map, &mut visited)
-                .is_none()
+            populate_xref_impl_inner(
+                &data,
+                data.len() - empty.len(),
+                &mut map,
+                &mut visited,
+                None
+            )
+            .is_none()
         );
     }
 
@@ -1857,7 +1919,7 @@ mod tests {
             data.extend_from_slice(payload_and_tail);
             let table = data.len();
             data.extend_from_slice(b"xref\ntrailer\n<< /XRefStm 0 >>");
-            assert!(populate_xref_impl(&data, table, &mut XrefMap::default()).is_none());
+            assert!(populate_xref_impl(&data, table, &mut XrefMap::default(), None).is_none());
         }
     }
 
@@ -1868,8 +1930,12 @@ mod tests {
         for (first, second) in [(0, stream.len()), (stream.len(), 0)] {
             let mut sections = BTreeMap::new();
             let mut map = XrefMap::default();
-            assert!(populate_xref_impl_inner(&data, first, &mut map, &mut sections).is_some());
-            assert!(populate_xref_impl_inner(&data, second, &mut map, &mut sections).is_some());
+            assert!(
+                populate_xref_impl_inner(&data, first, &mut map, &mut sections, None).is_some()
+            );
+            assert!(
+                populate_xref_impl_inner(&data, second, &mut map, &mut sections, None).is_some()
+            );
         }
     }
 

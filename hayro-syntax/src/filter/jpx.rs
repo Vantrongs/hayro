@@ -20,10 +20,11 @@ impl ImageColorSpace {
 pub(crate) fn header<'a>(
     data: &'a [u8],
     params: &ImageDecodeParams,
+    strict: bool,
 ) -> Option<hayro_jpeg2000::Image<'a>> {
     let settings = DecodeSettings {
         resolve_palette_indices: false,
-        strict: false,
+        strict,
         target_resolution: params.target_dimension,
         cancel: None,
     };
@@ -35,10 +36,14 @@ pub(crate) fn header<'a>(
         .or_else(|| hayro_jpeg2000::Image::new(data, &settings).ok())
 }
 
-pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterResult<'static>> {
+pub(crate) fn decode(
+    data: &[u8],
+    params: &ImageDecodeParams,
+    strict: bool,
+) -> Option<FilterResult<'static>> {
     use crate::object::stream::ImageColorSpace;
 
-    let image = header(data, params)?;
+    let image = header(data, params, strict)?;
     let width = image.width();
     let height = image.height();
     let cs = match image.color_space() {

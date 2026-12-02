@@ -24,6 +24,7 @@ use core::ops::Deref;
 
 mod geometry;
 mod inherit;
+mod text;
 mod tree;
 
 pub use geometry::{GeometryError, VisibleGeometry};
@@ -57,6 +58,9 @@ impl<'a> Pages<'a> {
         let ((tree, listed), lost) = match walked {
             Some((tree, listed)) => ((tree, listed), walk_lost),
             _ => {
+                if let Some(evidence) = xref.evidence() {
+                    evidence.record(None, crate::evidence::ReadIssue::PageTree);
+                }
                 let (scanned, lost) = xref.apart(|| tree::scan(xref));
                 let lost = lost.or(walk_lost);
                 ((tree::Tree::default(), scanned), lost)
@@ -278,6 +282,7 @@ pub struct Page<'a> {
     crop_box: Rect,
     rotation: Rotation,
     page_streams: OnceLock<(Option<Box<[u8]>>, Lost)>,
+    checked_operations: OnceLock<Result<Box<[u8]>, crate::evidence::ReadEvidence>>,
     resources: Resources<'a>,
     unreadable: Lost,
     ctx: ReaderContext<'a>,
@@ -302,6 +307,7 @@ impl<'a> Page<'a> {
             crop_box,
             rotation: inherited.rotation,
             page_streams: OnceLock::new(),
+            checked_operations: OnceLock::new(),
             resources: inherited.resources,
             unreadable,
             ctx: reader_ctx.clone(),
@@ -338,15 +344,45 @@ impl<'a> Page<'a> {
         self.id
     }
 
-    fn operations_impl(&self) -> Option<UntypedIter<'_>> {
-        let stream = self.page_stream()?;
-        let iter = UntypedIter::new(stream);
-
-        Some(iter)
+    fn checked_content(&self) -> Result<&[u8], crate::evidence::ReadEvidence> {
+        use crate::evidence::{ReadEvidence, ReadIssue};
+        self.checked_operations
+            .get_or_init(|| {
+                let mut bytes = Vec::new();
+                self.read_contents(&mut |chunk| bytes.extend_from_slice(chunk), true)
+                    .map_err(|error| {
+                        let (id, kind) = match error {
+                            ContentError::Unreadable(id) => (id, ReadIssue::PageContent),
+                            ContentError::Decode(id, DecodeFailure::Budget) => {
+                                (id, ReadIssue::MemoryBudget)
+                            }
+                            ContentError::Decode(id, _) => (id, ReadIssue::PageContent),
+                        };
+                        ReadEvidence {
+                            object: id.or(self.id),
+                            kind,
+                        }
+                    })?;
+                crate::content::validate_operations(&bytes).map_err(|offset| ReadEvidence {
+                    object: self.id,
+                    kind: ReadIssue::Operation(offset),
+                })?;
+                Ok(bytes.into_boxed_slice())
+            })
+            .as_deref()
+            .map_err(|event| {
+                if let Some(evidence) = self.xref().evidence() {
+                    evidence.record(event.object, event.kind);
+                }
+                *event
+            })
     }
 
     /// Return the cached decoded content of the page.
     pub fn page_stream(&self) -> Option<&[u8]> {
+        if self.xref().evidence().is_some() {
+            return self.checked_content().ok();
+        }
         let (data, lost) = self.page_streams.get_or_init(|| {
             self.xref()
                 .watch(|| self.read_page_stream().map(Vec::into_boxed_slice))
@@ -357,6 +393,9 @@ impl<'a> Page<'a> {
 
     /// Decode and concatenate the readable content streams.
     pub fn read_page_stream(&self) -> Option<Vec<u8>> {
+        if self.xref().evidence().is_some() {
+            return self.checked_content().ok().map(<[u8]>::to_vec);
+        }
         if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
             Some(stream.decoded_page_content().ok()?.into_owned())
         } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
@@ -451,11 +490,23 @@ impl<'a> Page<'a> {
 
     /// Emits each decoded content stream and the separators between array entries.
     pub fn try_page_stream_to(&self, out: &mut dyn FnMut(&[u8])) -> Result<(), ContentError> {
+        self.read_contents(out, self.xref().evidence().is_some())
+    }
+
+    fn read_contents(
+        &self,
+        out: &mut dyn FnMut(&[u8]),
+        strict_parts: bool,
+    ) -> Result<(), ContentError> {
         let xref = self.xref();
         let (result, lost) = xref.watch(|| {
             let resolve = |item: MaybeRef<Object<'a>>| {
                 let id = item.as_obj_ref().map(Into::into);
-                (id, item.resolve(&self.ctx).unwrap_or(Object::Null(Null)))
+                let value = item.resolve(&self.ctx);
+                if strict_parts && value.is_none() {
+                    return Err(ContentError::Unreadable(id));
+                }
+                Ok((id, value.unwrap_or(Object::Null(Null))))
             };
             let emit = |id, object, spaced, out: &mut dyn FnMut(&[u8])| match object {
                 Object::Stream(stream) => {
@@ -467,11 +518,11 @@ impl<'a> Page<'a> {
                     }
                     Ok(())
                 }
-                Object::Null(_) => Ok(()),
+                Object::Null(_) if !strict_parts || !spaced => Ok(()),
                 _ => Err(ContentError::Unreadable(id)),
             };
             if let Some(contents) = self.inner.get_raw(CONTENTS) {
-                let (id, value) = resolve(contents);
+                let (id, value) = resolve(contents)?;
                 if let Object::Array(array) = value {
                     const REPEATED_STREAM_MAX: usize = 64 << 10;
                     const REPEATED_CACHE_BUDGET: usize = 1 << 20;
@@ -491,7 +542,7 @@ impl<'a> Page<'a> {
                             out(b" ");
                             continue;
                         }
-                        let (id, obj) = resolve(item);
+                        let (id, obj) = resolve(item)?;
                         let repeat = key.filter(|k| counts.get(k).copied().unwrap_or(0) > 1);
                         if let (Some(k), Object::Stream(stream)) = (repeat, &obj) {
                             let mut capture = Some(Vec::new());
@@ -606,8 +657,8 @@ impl<'a> Page<'a> {
     }
 
     /// Return an untyped iterator over the operators of the page's content stream.
-    pub fn operations(&self) -> UntypedIter<'_> {
-        self.operations_impl().unwrap_or(UntypedIter::empty())
+    pub fn operations(&self) -> Result<UntypedIter<'_>, crate::evidence::ReadEvidence> {
+        self.checked_content().map(UntypedIter::new)
     }
 
     /// Get the raw dictionary of the page.
@@ -622,7 +673,7 @@ impl<'a> Page<'a> {
 
     /// Return a typed iterator over the operators of the page's content stream.
     pub fn typed_operations(&self) -> TypedIter<'_> {
-        TypedIter::from_untyped(self.operations())
+        TypedIter::new(self.page_stream().unwrap_or_default())
     }
 
     /// Return the initial transform for rendering the page.

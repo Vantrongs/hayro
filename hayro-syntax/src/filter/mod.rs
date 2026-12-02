@@ -76,6 +76,7 @@ impl Filter {
         params: &Dict<'_>,
         #[cfg_attr(not(feature = "images"), allow(unused))] image_params: &ImageDecodeParams,
         recover_ascii_hex: bool,
+        #[cfg_attr(not(feature = "images"), allow(unused))] strict: bool,
     ) -> Result<FilterResult<'static>, DecodeFailure> {
         crate::work::told(data.len());
         let result = match self {
@@ -95,19 +96,19 @@ impl Filter {
                 .map(FilterResult::from_data)
                 .ok_or(DecodeFailure::StreamDecode),
             #[cfg(feature = "images")]
-            Self::DctDecode => {
-                dct::decode(data, params, image_params).ok_or(DecodeFailure::ImageDecode)
-            }
+            Self::DctDecode => dct::decode(data, params, image_params, strict),
             #[cfg(feature = "images")]
             Self::CcittFaxDecode => {
-                ccitt::decode(data, params, image_params).ok_or(DecodeFailure::ImageDecode)
+                ccitt::decode(data, params, image_params, strict).ok_or(DecodeFailure::ImageDecode)
             }
             #[cfg(feature = "images")]
             Self::Jbig2Decode => {
                 jbig2::decode(data, params, image_params).ok_or(DecodeFailure::ImageDecode)
             }
             #[cfg(feature = "images")]
-            Self::JpxDecode => jpx::decode(data, image_params).ok_or(DecodeFailure::ImageDecode),
+            Self::JpxDecode => {
+                jpx::decode(data, image_params, strict).ok_or(DecodeFailure::ImageDecode)
+            }
             #[cfg(not(feature = "images"))]
             Self::DctDecode | Self::CcittFaxDecode | Self::Jbig2Decode | Self::JpxDecode => {
                 Err(DecodeFailure::ImageDecode)
@@ -121,11 +122,12 @@ impl Filter {
     }
 }
 
-fn reserve_with_budget(
-    output: &mut Vec<u8>,
+fn reserve_with_budget<T>(
+    output: &mut Vec<T>,
     additional: usize,
     fits: impl Fn(usize) -> bool,
 ) -> Result<bool, DecodeFailure> {
+    let fits = |count: usize| fits(count.saturating_mul(size_of::<T>()));
     let needed = output
         .len()
         .checked_add(additional)

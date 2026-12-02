@@ -193,6 +193,12 @@ impl StandardKind {
         fallback: bool,
         loader: &ProgramLoader<'_>,
     ) -> Option<Self> {
+        if fallback && let Some(evidence) = dict.xref().evidence() {
+            evidence.record(
+                dict.obj_id(),
+                hayro_syntax::evidence::ReadIssue::MissingFont,
+            );
+        }
         let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
         let (widths, missing_width) = read_widths(dict, &descriptor)?;
 

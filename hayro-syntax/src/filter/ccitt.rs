@@ -14,8 +14,9 @@ pub(crate) fn decode(
     data: &[u8],
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
+    strict: bool,
 ) -> Option<FilterResult<'static>> {
-    Fax::new(params, image_params.height, None).decode(data, FaxRows::Packed)
+    Fax::new(params, image_params.height, strict, None).decode(data, FaxRows::Packed)
 }
 
 pub(crate) fn can_expand(dict: &Dict<'_>) -> bool {
@@ -39,6 +40,7 @@ impl Fax {
     pub(crate) fn new(
         params: &Dict<'_>,
         height: u32,
+        strict: bool,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Self {
         let k = params.get::<i32>(K).unwrap_or(0);
@@ -64,7 +66,7 @@ impl Fax {
             } else {
                 EncodingMode::Group3_2D
             },
-            strict: false,
+            strict,
             cancel: None,
         };
         let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
@@ -128,7 +130,9 @@ impl Fax {
         if settings.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(DecodeFailure::Cancelled);
         }
-        if result.is_err() && decoder.decoded_rows == 0 {
+        if (result.is_err() && (settings.strict || decoder.decoded_rows == 0))
+            || (settings.strict && rows != 0 && decoder.decoded_rows != rows)
+        {
             return Err(DecodeFailure::ImageDecode);
         }
 
@@ -263,7 +267,7 @@ mod tests {
     fn issue1258() {
         let params = Dict::from_bytes(b"<< /K 0 /Columns 8 /Rows 1 >>").unwrap();
 
-        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default()).unwrap();
+        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default(), false).unwrap();
 
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
@@ -273,7 +277,7 @@ mod tests {
     fn unknown_rows() {
         let params = Dict::from_bytes(b"<< /K 0 /Columns 8 >>").unwrap();
 
-        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default()).unwrap();
+        let decoded = decode(&[0x35, 0x14], &params, &ImageDecodeParams::default(), false).unwrap();
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
 
@@ -281,7 +285,7 @@ mod tests {
             is_indexed: true,
             ..Default::default()
         };
-        let decoded = decode(&[0x35, 0x14], &params, &image_params).unwrap();
+        let decoded = decode(&[0x35, 0x14], &params, &image_params, false).unwrap();
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
     }

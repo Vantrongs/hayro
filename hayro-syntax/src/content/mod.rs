@@ -108,7 +108,7 @@ impl<'a> UntypedIter<'a> {
     pub fn next(&mut self) -> Option<Instruction<'_, 'a>> {
         self.stack.clear();
 
-        let operator = read_instruction(&mut self.reader, &mut self.stack)?;
+        let operator = read_instruction::<false>(&mut self.reader, &mut self.stack)?;
         self.operator = Some(operator);
         Some(Instruction {
             operands: &self.stack,
@@ -117,7 +117,45 @@ impl<'a> UntypedIter<'a> {
     }
 }
 
-fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Operator<'a>> {
+/// Checks instruction syntax and operands, returning the offset of the first invalid instruction.
+pub fn validate_operations(data: &[u8]) -> Result<(), usize> {
+    let mut reader = Reader::new(data);
+    let mut stack = Stack::new();
+    let mut compatibility = 0_usize;
+    loop {
+        reader.skip_white_spaces_and_comments();
+        let start = reader.offset();
+        if reader.at_end() {
+            return if compatibility == 0 {
+                Ok(())
+            } else {
+                Err(start)
+            };
+        }
+        stack.clear();
+        let operator = read_instruction::<true>(&mut reader, &mut stack).ok_or(start)?;
+        match operator.as_ref() {
+            b"BX" => compatibility += 1,
+            b"EX" => compatibility = compatibility.checked_sub(1).ok_or(start)?,
+            _ => {
+                let op = Instruction {
+                    operator: &operator,
+                    operands: &stack,
+                };
+                match TypedInstruction::dispatch(&op) {
+                    None => return Err(start),
+                    Some(TypedInstruction::Fallback(_)) if compatibility == 0 => return Err(start),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn read_instruction<'a, const STRICT: bool>(
+    r: &mut Reader<'a>,
+    stack: &mut Stack<'a>,
+) -> Option<Operator<'a>> {
     // Keeps the read position in a register; must be written back before calling out.
     let mut cur = r.clone();
 
@@ -146,7 +184,7 @@ fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Ope
         match first {
             b'.' | b'+' | b'-' | b'0'..=b'9' | b'/' | b'[' | b'<' | b'(' => {
                 *r = cur;
-                read_operand(r, stack, first)?;
+                read_operand::<STRICT>(r, stack, first)?;
                 cur = r.clone();
             }
             _ => {
@@ -166,7 +204,11 @@ fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Ope
     }
 }
 
-fn read_operand<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>, first: u8) -> Option<()> {
+fn read_operand<'a, const STRICT: bool>(
+    r: &mut Reader<'a>,
+    stack: &mut Stack<'a>,
+    first: u8,
+) -> Option<()> {
     let object = match first {
         b'.' | b'+' | b'-' | b'0'..=b'9' => Number::read_fallback(r, true).map(Object::Number),
         _ => r.read_without_context::<Object<'a>>(),
@@ -174,7 +216,7 @@ fn read_operand<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>, first: u8) -> Opt
     // A number glued to regular characters acts as an unknown operator; skip it (issue 994).
     if let Some(object) = object {
         stack.push(object)
-    } else if r.read_without_context::<Operator<'a>>().is_some() {
+    } else if !STRICT && r.read_without_context::<Operator<'a>>().is_some() {
         stack.clear();
         Some(())
     } else {
@@ -348,10 +390,6 @@ impl<'a> TypedIter<'a> {
         Self {
             untyped: UntypedIter::new(data),
         }
-    }
-
-    pub(crate) fn from_untyped(untyped: UntypedIter<'a>) -> Self {
-        Self { untyped }
     }
 
     /// Return the next typed instruction.

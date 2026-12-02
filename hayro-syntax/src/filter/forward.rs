@@ -2,14 +2,16 @@ use super::ascii_hex::decode_hex_digit;
 use super::lzw_flate::lzw::Table;
 use super::png::{RowFilter, unfilter_row};
 use super::{Filter, predictor};
+use crate::evidence::{Evidence, ReadIssue};
 use crate::object::Dict;
+use crate::object::ObjectIdentifier;
 use crate::object::stream::{DecodeFailure, DecryptedReader};
 use crate::sync::CancelArc;
 use crate::trivia::is_white_space_character;
-#[cfg(not(feature = "unsafe"))]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE};
 #[cfg(not(feature = "unsafe"))]
 use miniz_oxide::{
     DataFormat, MZError, MZFlush, MZStatus,
@@ -28,6 +30,8 @@ pub struct DecodedReader<'a> {
     failed: Option<usize>,
     strict: bool,
     inflated: u64,
+    framing: bool,
+    image: Option<(Evidence, Option<ObjectIdentifier>)>,
 }
 
 #[derive(Default)]
@@ -74,6 +78,7 @@ enum Codec {
         header: Vec<u8>,
         started: bool,
     },
+    Zlib(Option<Box<Zlib>>),
     Predict(Predict),
 }
 
@@ -99,7 +104,30 @@ impl<'a> DecodedReader<'a> {
             failed: None,
             strict,
             inflated: 0,
+            framing: false,
+            image: None,
         }
+    }
+
+    pub(crate) fn damaged_trailer(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(&layer.codec, Codec::Zlib(Some(z)) if z.damaged))
+    }
+
+    pub(crate) fn check_framing(&mut self, image: Option<(Evidence, Option<ObjectIdentifier>)>) {
+        self.framing = true;
+        self.image = image;
+    }
+
+    /// Checks the remaining decoded rows and filter trailers.
+    pub fn finish(&mut self) -> Result<(), DecodeFailure> {
+        self.drain_strict(|_| {})
+    }
+
+    /// Verifies the filter trailers and rejects any remaining decoded bytes.
+    pub fn finish_exact(&mut self) -> Result<(), DecodeFailure> {
+        self.try_drain_strict(None, |_, _| Err(DecodeFailure::StreamDecode))
     }
 
     pub(crate) fn add(
@@ -111,8 +139,8 @@ impl<'a> DecodedReader<'a> {
     ) -> Option<()> {
         let codec = match filter {
             #[cfg(feature = "images")]
-            Filter::CcittFaxDecode if !self.strict => Codec::Fax(
-                super::ccitt::Fax::new(params, fax_height, self.cancel.clone()),
+            Filter::CcittFaxDecode => Codec::Fax(
+                super::ccitt::Fax::new(params, fax_height, self.strict, self.cancel.clone()),
                 Vec::new(),
             ),
             Filter::AsciiHexDecode => Codec::Hex(None),
@@ -131,6 +159,7 @@ impl<'a> DecodedReader<'a> {
                 len: 0,
                 previous: None,
             },
+            Filter::FlateDecode if self.framing => Codec::Zlib(None),
             Filter::FlateDecode => {
                 let mode = mode.unwrap_or(if self.strict {
                     FlateMode::Wrapped
@@ -148,7 +177,7 @@ impl<'a> DecodedReader<'a> {
         };
         self.push(codec);
         if matches!(filter, Filter::FlateDecode | Filter::LzwDecode)
-            && let Some(layout) = predictor::Rows::read(params).ok()?
+            && let Some(layout) = predictor::Rows::from_params(params, self.framing).ok()?
         {
             self.push(Codec::Predict(Predict {
                 layout,
@@ -193,6 +222,9 @@ impl<'a> DecodedReader<'a> {
                 .map(|layer| {
                     layer.out.bytes.capacity()
                         + match &layer.codec {
+                            Codec::Zlib(z) => z
+                                .as_ref()
+                                .map_or(0, |z| size_of::<Zlib>() + z.window.capacity()),
                             Codec::Predict(p) => p.previous.capacity() + p.row.capacity(),
                             Codec::Flate { state, header, .. } => {
                                 header.capacity() + usize::from(state.is_some()) * INFLATER_BYTES
@@ -438,7 +470,18 @@ impl<'a> DecodedReader<'a> {
             let data = &input.bytes[input.pos..];
             let eof = input.end;
             let previous = layer.working_bytes();
-            let step = layer.step(data, eof, self.strict, fits.zip(fax_base));
+            let step = layer.step(data, eof, self.strict, self.framing, fits.zip(fax_base));
+            if let Codec::Zlib(Some(z)) = &layer.codec
+                && z.damaged
+                && step.as_ref().is_ok_and(|s| matches!(s, Some((_, true))))
+            {
+                if let Some((evidence, id)) = &self.image {
+                    evidence.record(*id, ReadIssue::FlateTrailer);
+                } else {
+                    self.failed = Some(i - 1);
+                    return Err(DecodeFailure::StreamDecode);
+                }
+            }
             self.layer_bytes = self.layer_bytes - previous as u128 + layer.working_bytes() as u128;
             let step = step?;
             let Some((n, done)) = step else {
@@ -447,7 +490,7 @@ impl<'a> DecodedReader<'a> {
             };
             crate::work::told(n + layer.out.bytes.len());
             input.pos += n;
-            if matches!(layer.codec, Codec::Flate { .. }) {
+            if matches!(layer.codec, Codec::Flate { .. } | Codec::Zlib(_)) {
                 self.inflated = self.inflated.saturating_add(layer.out.bytes.len() as u64);
             }
             layer.out.end = done;
@@ -472,6 +515,7 @@ impl Layer {
                         5
                     })
             }
+            Codec::Zlib(_) => size_of::<Zlib>() + 2 * TINFL_LZ_DICT_SIZE,
             Codec::Flate { .. } => BLOCK + INFLATER_BYTES + 8,
             Codec::Run { .. } => 2 * BLOCK,
             Codec::Lzw { table, .. } => (2 * BLOCK)
@@ -489,6 +533,7 @@ impl Layer {
         data: &[u8],
         eof: bool,
         strict: bool,
+        framing: bool,
         #[cfg_attr(not(feature = "images"), allow(unused_variables))] budget: Option<(
             &dyn Fn(usize) -> bool,
             usize,
@@ -529,6 +574,11 @@ impl Layer {
                 }
                 Some((data.len(), eof))
             }
+            Codec::Zlib(z) => {
+                z.get_or_insert_with(Box::default)
+                    .step(data, eof, &mut self.out.bytes)?
+            }
+            Codec::Predict(p) => p.step(data, eof, &mut self.out.bytes, framing),
             codec => codec.step(data, eof, &mut self.out.bytes, strict),
         })
     }
@@ -572,9 +622,7 @@ impl Codec {
             }
             return state.step(data, eof, strict, out);
         }
-        if let Self::Predict(p) = self {
-            return p.step(data, eof, out);
-        }
+
         let mut n = 0;
         let mut terminated = false;
         while n < data.len() && out.len() < BLOCK {
@@ -731,6 +779,95 @@ const INFLATER_BYTES: usize = 48 * 1024;
 #[cfg(not(feature = "unsafe"))]
 const INFLATER_BYTES: usize = size_of::<InflateState>();
 
+#[derive(Default)]
+struct Zlib {
+    state: DecompressorOxide,
+    window: Vec<u8>,
+    position: usize,
+    header: Vec<u8>,
+    checksum: simd_adler32::Adler32,
+    trailer: Vec<u8>,
+    blocks_done: bool,
+    block_boundary: bool,
+    damaged: bool,
+}
+
+impl Zlib {
+    fn step(
+        &mut self,
+        data: &[u8],
+        eof: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(usize, bool)>, DecodeFailure> {
+        use miniz_oxide::inflate::{
+            TINFLStatus,
+            core::{
+                decompress,
+                inflate_flags::{TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY},
+            },
+        };
+        if self.header.len() < 2 {
+            let n = (2 - self.header.len()).min(data.len());
+            self.header.extend_from_slice(&data[..n]);
+            if self.header.len() == 2 && (!zlib_header(&self.header) || self.header[1] & 32 != 0)
+                || n == 0 && eof
+            {
+                return Ok(None);
+            }
+            return Ok(Some((n, false)));
+        }
+        if self.blocks_done {
+            if data.len() > 4 - self.trailer.len() {
+                return Ok(None);
+            }
+            self.trailer.extend_from_slice(data);
+            if eof {
+                self.damaged = self.trailer != self.checksum.finish().to_be_bytes();
+            }
+            return Ok(Some((data.len(), eof)));
+        }
+        if eof && data.is_empty() && self.block_boundary {
+            self.damaged = true;
+            return Ok(Some((0, true)));
+        }
+        if self.window.is_empty() {
+            self.window
+                .try_reserve_exact(TINFL_LZ_DICT_SIZE)
+                .map_err(|_| DecodeFailure::Budget)?;
+            self.window.resize(TINFL_LZ_DICT_SIZE, 0);
+        }
+        let flags =
+            TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY | if eof { 0 } else { TINFL_FLAG_HAS_MORE_INPUT };
+        let (status, used, made) = decompress(
+            &mut self.state,
+            data,
+            &mut self.window,
+            self.position,
+            flags,
+        );
+        let decoded = &self.window[self.position..self.position + made];
+        self.checksum.write(decoded);
+        out.try_reserve_exact(made)
+            .map_err(|_| DecodeFailure::Budget)?;
+        out.extend_from_slice(decoded);
+        self.position = (self.position + made) % TINFL_LZ_DICT_SIZE;
+        self.block_boundary = false;
+        match status {
+            TINFLStatus::BlockBoundary => {
+                self.block_boundary = self
+                    .state
+                    .block_boundary_state()
+                    .is_some_and(|s| s.num_bits == 0)
+            }
+            TINFLStatus::NeedsMoreInput if used != 0 => (),
+            TINFLStatus::HasMoreOutput if made != 0 => (),
+            TINFLStatus::Done => self.blocks_done = true,
+            _ => return Ok(None),
+        }
+        Ok(Some((used, false)))
+    }
+}
+
 struct Inflater {
     #[cfg(feature = "unsafe")]
     inner: zlib_rs::Inflate,
@@ -791,9 +928,18 @@ impl Inflater {
 }
 
 impl Predict {
-    fn step(&mut self, data: &[u8], eof: bool, out: &mut Vec<u8>) -> Option<(usize, bool)> {
+    fn step(
+        &mut self,
+        data: &[u8],
+        eof: bool,
+        out: &mut Vec<u8>,
+        framing: bool,
+    ) -> Option<(usize, bool)> {
         let mut n = 0;
         if !self.layout.tiff && self.filter.is_none() && !data.is_empty() {
+            if framing && RowFilter::from_u8(data[0]).is_none() {
+                return None;
+            }
             self.filter = Some(data[0]);
             n = 1;
         }
@@ -801,6 +947,13 @@ impl Predict {
         self.row.extend_from_slice(&data[n..n + take]);
         n += take;
         let end = eof && n == data.len();
+        if framing
+            && end
+            && self.row.len() != self.layout.width
+            && (!self.row.is_empty() || self.filter.is_some())
+        {
+            return None;
+        }
         if self.row.len() == self.layout.width || end && !self.row.is_empty() {
             if self.layout.tiff {
                 if self.layout.bpc == 16 && self.row.len() % 2 == 1 {

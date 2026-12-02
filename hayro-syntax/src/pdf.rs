@@ -24,12 +24,15 @@ pub enum LoadPdfError {
     Decryption(DecryptionError),
     /// The PDF was invalid or could not be parsed due to some other unknown reason.
     Invalid,
+    /// A structural stream exceeded the available memory.
+    OutOfMemory,
 }
 
 impl core::fmt::Display for LoadPdfError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Decryption(_) => write!(f, "failed to decrypt PDF"),
+            Self::OutOfMemory => write!(f, "insufficient memory for PDF"),
             Self::Invalid => write!(f, "invalid PDF"),
         }
     }
@@ -39,7 +42,7 @@ impl core::error::Error for LoadPdfError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decryption(e) => Some(e),
-            Self::Invalid => None,
+            Self::Invalid | Self::OutOfMemory => None,
         }
     }
 }
@@ -51,12 +54,45 @@ impl Pdf {
         Self::new_with_password(data, "")
     }
 
+    /// Opens a PDF and records read evidence for its lifetime.
+    pub fn with_evidence(
+        data: impl Into<PdfData>,
+        password: &str,
+    ) -> Result<(Self, crate::evidence::Evidence), LoadPdfError> {
+        Self::with_evidence_budget(data, password, usize::MAX)
+    }
+
+    /// Opens a PDF with a memory budget for decoding structural streams.
+    pub fn with_evidence_budget(
+        data: impl Into<PdfData>,
+        password: &str,
+        bytes: usize,
+    ) -> Result<(Self, crate::evidence::Evidence), LoadPdfError> {
+        let evidence = crate::evidence::Evidence::with_budget(bytes);
+        let mut data = data.into();
+        data.evidence = Some(evidence.clone());
+        let pdf = Self::open(data, password);
+        if evidence.admission() == crate::evidence::Admission::OOM {
+            return Err(LoadPdfError::OutOfMemory);
+        }
+        let pdf = pdf?;
+        if pdf.xref().is_repaired() {
+            evidence.record(None, crate::evidence::ReadIssue::RebuiltXref);
+        }
+        Ok((pdf, evidence))
+    }
+
     /// Try to read the given PDF file with a password.
     pub fn new_with_password(
         data: impl Into<PdfData>,
         password: &str,
     ) -> Result<Self, LoadPdfError> {
-        let data = data.into();
+        let mut data = data.into();
+        data.evidence = None;
+        Self::open(data, password)
+    }
+
+    fn open(data: PdfData, password: &str) -> Result<Self, LoadPdfError> {
         let password = password.as_bytes();
         let version = find_version(data.as_ref()).unwrap_or(PdfVersion::Pdf10);
         let xref = match root_xref(data.clone(), password) {

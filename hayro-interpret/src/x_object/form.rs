@@ -33,7 +33,19 @@ impl<'a> FormXObject<'a> {
     ) -> Option<Self> {
         let dict = stream.dict();
 
-        let mut decoded = stream.decoded_data().ok()?;
+        let mut decoded = if let Some(evidence) = dict.xref().evidence() {
+            use hayro_syntax::evidence::ReadIssue;
+            let data = stream
+                .decoded_strict()
+                .map_err(|_| evidence.record(dict.obj_id(), ReadIssue::PageContent))
+                .ok()?;
+            hayro_syntax::content::validate_operations(&data)
+                .map_err(|offset| evidence.record(dict.obj_id(), ReadIssue::Operation(offset)))
+                .ok()?;
+            data
+        } else {
+            stream.decoded_data().ok()?
+        };
         if let Cow::Owned(bytes) = &mut decoded {
             bytes.shrink_to_fit();
         }
@@ -76,7 +88,16 @@ impl<'a> FormXObject<'a> {
         context: &mut Context<'a>,
         device: &mut impl Device<'a>,
     ) {
-        if !context.ocg_state.is_visible() || !context.begin_nested_interpretation() {
+        if !context.ocg_state.is_visible() {
+            return;
+        }
+        if !context.begin_nested_interpretation() {
+            if let Some(evidence) = self.dict.xref().evidence() {
+                evidence.record(
+                    self.dict.obj_id(),
+                    hayro_syntax::evidence::ReadIssue::MissingXObject,
+                );
+            }
             return;
         }
 
@@ -106,6 +127,7 @@ impl<'a> FormXObject<'a> {
             fill: FillRule::NonZero,
         });
 
+        let parent = std::mem::replace(&mut context.content_owner, self.dict.obj_id());
         interpret(
             iter,
             self.resources.as_ref().unwrap_or(resources),
@@ -113,6 +135,7 @@ impl<'a> FormXObject<'a> {
             device,
         );
 
+        context.content_owner = parent;
         device.pop_clip();
 
         if self.is_transparency_group {

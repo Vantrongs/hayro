@@ -733,6 +733,7 @@ dependencies = [
  "miniz_oxide",
  "self_cell",
  "sha2",
+ "simd-adler32",
  "smallvec",
  "windows-sys 0.61.2",
  "zlib-rs",
@@ -2309,7 +2310,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zune-core"
 version = "0.5.4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=dd210f3d8bece3bc1889daea95a5f4e3d9a44c57#dd210f3d8bece3bc1889daea95a5f4e3d9a44c57"
+source = "git+https://github.com/Vantrongs/zune-image?rev=0ac53df3a9296bab97ccee88b6e81587b96db89d#0ac53df3a9296bab97ccee88b6e81587b96db89d"
 
 [[package]]
 name = "zune-jpeg"
@@ -2323,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=dd210f3d8bece3bc1889daea95a5f4e3d9a44c57#dd210f3d8bece3bc1889daea95a5f4e3d9a44c57"
+source = "git+https://github.com/Vantrongs/zune-image?rev=0ac53df3a9296bab97ccee88b6e81587b96db89d#0ac53df3a9296bab97ccee88b6e81587b96db89d"
 dependencies = [
  "zune-core",
 ]

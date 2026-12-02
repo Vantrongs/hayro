@@ -183,11 +183,15 @@ impl<'a> Font<'a> {
 
     /// Read the next character code from a string, returning the code and its length.
     pub fn read_code(&self, bytes: &[u8], offset: usize) -> (u32, usize) {
+        self.try_read_code(bytes, offset).unwrap_or((0, 1))
+    }
+
+    /// Reads a character code only when recognized by the font encoding.
+    pub fn try_read_code(&self, bytes: &[u8], offset: usize) -> Option<(u32, usize)> {
+        let first = *bytes.get(offset)?;
         match &self.0 {
-            FontType::Type1(_) => (bytes[offset] as u32, 1),
-            FontType::TrueType(_) => (bytes[offset] as u32, 1),
             FontType::Type0(t) => t.read_code(bytes, offset),
-            FontType::Type3(_) => (bytes[offset] as u32, 1),
+            _ => Some((u32::from(first), 1)),
         }
     }
 
@@ -796,9 +800,56 @@ pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
         .flatten()
 }
 
-pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
-    dict.get::<Stream<'_>>(TO_UNICODE)
-        .and_then(|s| s.decoded_data().ok())
+#[derive(Debug, Clone)]
+pub(crate) struct UnicodeMap {
+    map: CMap,
+    source: Option<(
+        hayro_syntax::evidence::Evidence,
+        Option<hayro_syntax::object::ObjectIdentifier>,
+    )>,
+}
+
+impl Deref for UnicodeMap {
+    type Target = CMap;
+    fn deref(&self) -> &CMap {
+        &self.map
+    }
+}
+
+impl UnicodeMap {
+    pub(crate) fn inferred(map: CMap) -> Self {
+        Self { map, source: None }
+    }
+
+    pub(crate) fn lookup_bf_string(&self, code: u32) -> Option<BfString> {
+        let value = self.map.lookup_bf_string(code);
+        if let Some((evidence, id)) = &self.source
+            && match &value {
+                None => true,
+                Some(BfString::Char(c)) => matches!(*c, '\0' | '\u{fffd}'),
+                Some(BfString::String(s)) => s.is_empty() || s.contains(['\0', '\u{fffd}']),
+            }
+        {
+            evidence.record(*id, hayro_syntax::evidence::ReadIssue::LostText);
+        }
+        value
+    }
+}
+
+pub(crate) fn read_to_unicode(
+    dict: &Dict<'_>,
+    cmap_resolver: &CMapResolverFn,
+) -> Option<UnicodeMap> {
+    let evidence = dict.xref().evidence();
+    let map = dict
+        .get::<Stream<'_>>(TO_UNICODE)
+        .and_then(|s| {
+            if evidence.is_some() {
+                s.decoded_strict().ok()
+            } else {
+                s.decoded_data().ok()
+            }
+        })
         // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
         .or_else(|| {
             dict.get::<Name<'_>>(TO_UNICODE)
@@ -807,8 +858,32 @@ pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -
         })
         .and_then(|data| {
             let cmap_resolver = cmap_resolver.clone();
-            CMap::parse(&data, move |name| (cmap_resolver)(name))
-        })
+            CMap::parse(&data, move |name| {
+                let found = (cmap_resolver)(name);
+                if found.is_none()
+                    && let Some(evidence) = evidence
+                {
+                    evidence.record(
+                        dict.obj_id(),
+                        hayro_syntax::evidence::ReadIssue::MissingCMap,
+                    );
+                }
+                found
+            })
+        });
+    if map.is_none()
+        && let Some(evidence) = evidence
+        && dict.contains_key(TO_UNICODE)
+    {
+        evidence.record(
+            dict.obj_id(),
+            hayro_syntax::evidence::ReadIssue::MissingCMap,
+        );
+    }
+    map.map(|map| UnicodeMap {
+        map,
+        source: evidence.map(|e| (e.clone(), dict.obj_id())),
+    })
 }
 
 pub(crate) fn normalized_glyph_name(mut name: &str) -> &str {

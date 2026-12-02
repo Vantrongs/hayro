@@ -1,5 +1,6 @@
 use crate::FontLoader;
 use crate::GlyphId;
+use crate::UnicodeMap;
 use crate::generated::{glyph_names, mac_os_roman, mac_roman, standard};
 use crate::program::{CmapPlatform, CmapSubtable, FontProgram, ProgramKind};
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
@@ -7,7 +8,7 @@ use crate::{
     Encoding, FallbackFontQuery, FontFlags, glyph_name_to_unicode, read_to_unicode,
     strip_subset_prefix, unicode_from_name,
 };
-use hayro_cmap::{BfString, CMap};
+use hayro_cmap::BfString;
 use hayro_syntax::object::Array;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
@@ -20,7 +21,7 @@ use std::ops::Deref;
 #[derive(Debug)]
 pub(crate) struct TrueTypeFont {
     kind: Kind,
-    to_unicode: Option<CMap>,
+    to_unicode: Option<UnicodeMap>,
 }
 
 impl TrueTypeFont {

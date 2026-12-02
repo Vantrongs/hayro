@@ -2,7 +2,8 @@
 
 pub use crate::crypto::reader::DecryptedReader;
 use crate::crypto::{DecryptionTarget, Decryptor};
-use crate::filter::Filter;
+use crate::evidence::{Admission, ReadIssue};
+pub use crate::filter::Filter;
 #[cfg(feature = "images")]
 pub use crate::filter::dct::JpegRows;
 pub use crate::filter::forward::DecodedReader;
@@ -33,8 +34,7 @@ use smallvec::SmallVec;
 pub struct FilterEntries<'a> {
     /// The key the filters are read from: /Filter, or /F, its abbreviation.
     pub key: &'static [u8],
-    filters: Filters<'a>,
-    params: Params<'a>,
+    entries: SmallVec<[FilterEntry<'a>; 2]>,
 }
 
 /// The filters of a dictionary (filter rule 1).
@@ -51,9 +51,8 @@ enum Filters<'a> {
 #[derive(Clone, Debug)]
 enum Params<'a> {
     None,
-    /// The parameters of a filter given by name, as written, and the context they
-    /// are resolved in.
-    One(Written<'a>, ReaderContext<'a>),
+    /// The written and resolved parameters of a filter given by name.
+    One(Written<'a>, Option<Object<'a>>),
     /// An array of parameters, whether it is reached through a reference.
     Many(Array<'a>, bool),
 }
@@ -85,18 +84,13 @@ pub struct FilterEntry<'a> {
     /// Whether the parameters are reached through a reference: their entry, or
     /// the array of parameters it is in.
     pub params_by_reference: bool,
-    /// The context `params_written` is resolved in, where there is one.
-    params_ctx: Option<ReaderContext<'a>>,
+    params: Dict<'a>,
 }
 
 impl<'a> FilterEntry<'a> {
-    /// The parameters, resolved: empty where they are no dictionary. They are
-    /// resolved at each call, and at none where the reading asks for none.
+    /// The resolved parameter dictionary.
     pub fn params(&self) -> Dict<'a> {
-        match (&self.params_written, &self.params_ctx) {
-            (Some(written), Some(ctx)) => resolved::<Dict<'a>>(written, ctx).unwrap_or_default(),
-            _ => Dict::empty(),
-        }
+        self.params.clone()
     }
 }
 
@@ -111,92 +105,124 @@ impl<'a> FilterEntries<'a> {
             let object = resolved::<Object<'a>>(&written, ctx);
             Some((written, object))
         };
+        let report = |kind| {
+            if let Some(evidence) = ctx.evidence() {
+                evidence.record(ctx.lookup_id(), kind);
+            }
+        };
+        let present = |(item, resolved): &(Written<'a>, Option<Object<'a>>)| {
+            !matches!(item, Written::Null) && !matches!(resolved, Some(Object::Null(_)))
+        };
         let one = |written, name| Filters::One(written, Filter::from_name(name));
-        let (key, filters) = match read(F) {
+        let inline = dict.is_inline_image();
+        let abbreviated = |key| if inline { read(key) } else { None };
+        let (key, filters) = match abbreviated(F) {
             Some((written, Some(Object::Name(name)))) => (F, one(written, name)),
             f => match (f, read(FILTER)) {
                 (_, Some((written, Some(Object::Name(name))))) => (FILTER, one(written, name)),
                 (Some((_, Some(Object::Array(array)))), _) => (F, Filters::Many(array)),
                 (_, Some((_, Some(Object::Array(array))))) => (FILTER, Filters::Many(array)),
-                _ => (FILTER, Filters::None),
+                (f, filter) => {
+                    if f.as_ref().is_some_and(present) || filter.as_ref().is_some_and(present) {
+                        report(ReadIssue::UnknownFilter(0));
+                    }
+                    (FILTER, Filters::None)
+                }
             },
         };
-        let params = match filters {
-            Filters::None => None,
-            _ => match dict.get_written(DP) {
-                Some(Written::Null) | None => dict.get_written(DECODE_PARMS),
-                dp => dp,
-            },
-        };
+        let params = abbreviated(DP)
+            .filter(present)
+            .or_else(|| read(DECODE_PARMS));
         let params = match (&filters, params) {
-            (Filters::One(..), Some(written)) => Params::One(written, ctx.clone()),
-            (Filters::Many(_), Some(written)) => match resolved::<Array<'a>>(&written, ctx) {
-                Some(array) => Params::Many(array, matches!(written, Written::Ref(_))),
-                None => Params::None,
-            },
+            (Filters::One(..), Some((written, resolved))) => {
+                if matches!(resolved, Some(Object::Array(_))) {
+                    report(ReadIssue::UnpairedParameters);
+                }
+                Params::One(written, resolved)
+            }
+            (Filters::Many(_), Some((written, Some(Object::Array(array))))) => {
+                Params::Many(array, matches!(written, Written::Ref(_)))
+            }
+            (_, Some(value)) if present(&value) => {
+                report(ReadIssue::UnpairedParameters);
+                Params::None
+            }
             _ => Params::None,
         };
-        Self {
-            key,
-            filters,
-            params,
-        }
-    }
-
-    /// The entries in order, each with the parameters in its place.
-    pub fn entries(&self) -> impl Iterator<Item = FilterEntry<'a>> + '_ {
-        let one = match (&self.filters, &self.params) {
-            (Filters::One(written, filter), params) => {
-                let (params_written, params_ctx) = match params {
-                    Params::One(written, ctx) => (Some(written.clone()), Some(ctx.clone())),
-                    _ => (None, None),
-                };
-                Some(FilterEntry {
-                    filter: *filter,
-                    written: written.clone(),
-                    params_by_reference: matches!(params_written, Some(Written::Ref(_))),
-                    params_written,
-                    params_ctx,
-                })
-            }
-            _ => None,
-        };
-        let many = match &self.filters {
-            Filters::Many(array) => Some((array.written(), array.ctx())),
-            _ => None,
-        };
-        let mut params = match &self.params {
-            Params::Many(array, by_reference) => {
-                Some((array.written(), array.ctx(), *by_reference))
-            }
-            _ => None,
-        };
-        let many = many.into_iter().flat_map(|(written, ctx)| {
-            written.map(move |written| (resolved::<Name<'a>>(&written, ctx), written))
-        });
-        one.into_iter().chain(many.map(move |(name, written)| {
-            // The parameters in the filter's place, whatever the entry names.
-            let (params_written, params_ctx, params_by_reference) = match &mut params {
-                Some((items, ctx, by_reference)) => match items.next() {
-                    Some(item) => {
-                        let by_reference = *by_reference || matches!(item, Written::Ref(_));
-                        (Some(item), Some((*ctx).clone()), by_reference)
+        let mut entries = SmallVec::new();
+        let mut add =
+            |filter: Option<Filter>,
+             written,
+             param: Option<(Written<'a>, Option<Object<'a>>, bool)>| {
+                let index = entries.len();
+                if filter.is_none() {
+                    report(ReadIssue::UnknownFilter(index));
+                }
+                let mut params = Dict::empty();
+                let mut params_by_reference = false;
+                let params_written = param.map(|(item, resolved, referenced)| {
+                    params_by_reference = referenced || matches!(item, Written::Ref(_));
+                    if !matches!(item, Written::Null) {
+                        match resolved {
+                            Some(Object::Dict(dict)) => params = dict,
+                            Some(Object::Null(_)) => (),
+                            _ => report(ReadIssue::InvalidParameters(index)),
+                        }
                     }
-                    None => (None, None, false),
-                },
-                None => (None, None, false),
+                    item
+                });
+                entries.push(FilterEntry {
+                    filter,
+                    written,
+                    params_written,
+                    params_by_reference,
+                    params,
+                });
             };
-            FilterEntry {
-                filter: name.and_then(Filter::from_name),
-                written,
-                params_written,
-                params_by_reference,
-                params_ctx,
+        match filters {
+            Filters::One(written, filter) => {
+                let param = match &params {
+                    Params::One(item, resolved) => Some((item.clone(), resolved.clone(), false)),
+                    _ => None,
+                };
+                add(filter, written, param);
             }
-        }))
+            Filters::Many(array) => {
+                let mut params = match &params {
+                    Params::Many(array, referenced) => {
+                        Some((array.written(), array.ctx(), *referenced))
+                    }
+                    _ => None,
+                };
+                let mut unpaired = false;
+                for written in array.written() {
+                    let filter =
+                        resolved::<Name<'a>>(&written, array.ctx()).and_then(Filter::from_name);
+                    let param = params.as_mut().and_then(|(items, ctx, referenced)| {
+                        let Some(item) = items.next() else {
+                            unpaired = true;
+                            return None;
+                        };
+                        let value = resolved::<Object<'a>>(&item, ctx);
+                        Some((item, value, *referenced))
+                    });
+                    add(filter, written, param);
+                }
+                if unpaired || params.is_some_and(|(mut items, _, _)| items.next().is_some()) {
+                    report(ReadIssue::UnpairedParameters);
+                }
+            }
+            Filters::None => (),
+        }
+        Self { key, entries }
     }
 
-    /// The entries that name a filter, the ones decoding applies.
+    /// The entries in source order.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = FilterEntry<'a>> + '_ {
+        self.entries.iter().cloned()
+    }
+
+    /// The entries that name a filter.
     pub fn applied(&self) -> impl Iterator<Item = (Filter, FilterEntry<'a>)> + '_ {
         self.entries()
             .filter_map(|entry| Some((entry.filter?, entry)))
@@ -234,6 +260,7 @@ impl PartialEq for Stream<'_> {
 /// The compressed input shared by whole-image preflight and decoding.
 #[cfg(feature = "images")]
 pub struct PreparedImage<'a> {
+    strict: bool,
     params: ImageDecodeParams,
     filter: Filter,
     options: Dict<'a>,
@@ -254,7 +281,7 @@ impl PreparedImage<'_> {
     ) -> Result<(u32, u32, usize, usize), DecodeFailure> {
         let input = self.input_bytes();
         let (width, height, channels, working) = if self.filter == Filter::JpxDecode {
-            let image = crate::filter::jpx::header(&self.data, &self.params)
+            let image = crate::filter::jpx::header(&self.data, &self.params, self.strict)
                 .ok_or(DecodeFailure::ImageDecode)?;
             let channels =
                 usize::from(image.color_space().num_channels()) + usize::from(image.has_alpha());
@@ -268,6 +295,7 @@ impl PreparedImage<'_> {
                 Cow::Borrowed(&self.data),
                 &self.options,
                 &self.params,
+                self.strict,
                 None,
                 None,
                 &|n| fits(input.saturating_add(n)),
@@ -292,7 +320,7 @@ impl PreparedImage<'_> {
     /// Decodes the prepared compressed bytes with the stream's codec parameters.
     pub fn decode(&self) -> Result<FilterResult<'static>, DecodeFailure> {
         self.filter
-            .apply(&self.data, &self.options, &self.params, false)
+            .apply(&self.data, &self.options, &self.params, false, self.strict)
     }
 }
 
@@ -394,8 +422,8 @@ impl<'a> Stream<'a> {
     ) -> Option<(Self, usize)> {
         forward_stream_opener(r, ends)?;
         let start = r.offset();
-        let length = dict
-            .get_single::<i64>(LENGTH)
+        let declared = dict.get_single::<i64>(LENGTH);
+        let length = declared
             .filter(|&n| n >= 0)
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let data = length
@@ -407,7 +435,18 @@ impl<'a> Stream<'a> {
             })
             .or_else(|| {
                 r.jump(start);
-                next.read(r)
+                let payload = next.read(r)?;
+                if let Some(evidence) = dict.ctx().evidence() {
+                    evidence.record(
+                        dict.ctx().lookup_id(),
+                        ReadIssue::StreamLength {
+                            declared,
+                            recovered: r.offset() - b"endstream".len() - start,
+                            payload: payload.len(),
+                        },
+                    );
+                }
+                Some(payload)
             })?;
         // A recovered terminator can precede the declared end of the payload.
         let payload_end = start.saturating_add(length.unwrap_or(0));
@@ -484,6 +523,7 @@ impl<'a> Stream<'a> {
         let options = prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?;
         let data = self.image_input(&prefix, None, fits)?;
         Ok(Some(PreparedImage {
+            strict: self.dict.xref().evidence().is_some(),
             params: params.clone(),
             filter,
             options,
@@ -535,6 +575,7 @@ impl<'a> Stream<'a> {
         let fax = crate::filter::ccitt::Fax::new(
             &prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?,
             params.height,
+            self.dict.xref().evidence().is_some(),
             cancel.clone(),
         );
         let data = self.image_input(&prefix, cancel, fits)?;
@@ -556,7 +597,136 @@ impl<'a> Stream<'a> {
         if prefix.filters.is_empty() {
             self.raw_data_with_budget(fits)
         } else {
-            self.collect_filters_with_budget(prefix, false, cancel, None, fits)
+            self.collect_filters_with_budget(
+                prefix,
+                self.dict.xref().evidence().is_some(),
+                cancel,
+                None,
+                fits,
+            )
+        }
+    }
+
+    /// Verifies full-resolution JPEG rows and records any proven out-of-frame restart intervals.
+    /// Rows are provisional until this call succeeds. The returned admission covers this codec
+    /// check. Consult the document's evidence for structural and filter recoveries as well.
+    #[cfg(feature = "images")]
+    pub fn verify_jpeg_rows(
+        &self,
+        params: &ImageDecodeParams,
+        fits: &dyn Fn(usize) -> bool,
+        rows: &mut dyn FnMut(&[u8]),
+    ) -> Result<Admission, DecodeFailure> {
+        let result = (|| {
+            let input = self
+                .prepare_image(params, fits)?
+                .ok_or(DecodeFailure::ImageDecode)?;
+            if input.filter != Filter::DctDecode {
+                return Err(DecodeFailure::ImageDecode);
+            }
+            crate::filter::dct::verify(
+                &input.data,
+                &input.options,
+                params,
+                &|n| fits(n.saturating_add(input.input_bytes())),
+                rows,
+            )
+        })();
+        self.record_image_result(
+            result.map(|count| (count != 0).then_some(ReadIssue::VerifiedJpegTail(count))),
+        )
+    }
+
+    /// Returns the JPEG frame after checking any extra whole restart intervals.
+    #[cfg(feature = "images")]
+    pub fn jpeg_frame<'b>(
+        &self,
+        bytes: &'b [u8],
+        options: &Dict<'_>,
+        params: &ImageDecodeParams,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Cow<'b, [u8]>, DecodeFailure> {
+        let result = crate::filter::dct::restart::verified_frame(bytes, options, params, fits);
+        self.record_image_result(
+            result
+                .as_ref()
+                .map(|(_, n)| (*n > 0).then_some(ReadIssue::VerifiedJpegTail(*n)))
+                .map_err(|e| *e),
+        )?;
+        result.map(|(frame, _)| frame)
+    }
+
+    /// Opens the byte filters preceding the image samples or terminal image codec.
+    pub fn image_sample_reader(&self) -> Result<DecodedReader<'a>, DecodeFailure> {
+        let mut filters = self.data_filters();
+        if filters.filters.last() == Some(&Filter::DctDecode) {
+            filters.filters.pop();
+            filters.params.pop();
+        }
+        let mut reader = DecodedReader::new(self.decrypted_reader()?, None, true);
+        reader.check_framing(
+            self.dict
+                .ctx()
+                .evidence()
+                .cloned()
+                .map(|e| (e, self.dict.ctx().lookup_id())),
+        );
+        for (f, params) in filters.filters.iter().zip(filters.params.iter()) {
+            reader
+                .add(*f, params, None, 0)
+                .ok_or(DecodeFailure::StreamDecode)?;
+        }
+        Ok(reader)
+    }
+
+    /// Verifies the decoded sample extent, predictor rows and Flate trailer.
+    pub fn verify_flate_samples(
+        &self,
+        required: usize,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<Admission, DecodeFailure> {
+        let result = (|| {
+            if self.data_filters().filters.as_slice() != [Filter::FlateDecode] {
+                return Err(DecodeFailure::StreamDecode);
+            }
+            let mut reader = self.image_sample_reader()?;
+            if !fits(reader.working_bytes()) {
+                return Err(DecodeFailure::Budget);
+            }
+            if reader.skip(required)? != required {
+                return Err(DecodeFailure::StreamDecode);
+            }
+            reader.finish_exact()?;
+            Ok(reader.damaged_trailer().then_some(ReadIssue::FlateTrailer))
+        })();
+        self.record_image_result(result)
+    }
+
+    fn record_image_result(
+        &self,
+        result: Result<Option<ReadIssue>, DecodeFailure>,
+    ) -> Result<Admission, DecodeFailure> {
+        if let Some(evidence) = self.dict.xref().evidence() {
+            let kind = match result {
+                Ok(issue) => issue,
+                Err(error) => error.sample_issue(),
+            };
+            if let Some(kind) = kind {
+                evidence.record(self.dict.ctx().lookup_id(), kind);
+            }
+        }
+        result.map(|issue| match issue {
+            Some(ReadIssue::VerifiedJpegTail(_)) => Admission::HarmlesslyRecovered,
+            Some(_) => Admission::ConsentRequired,
+            None => Admission::Intact,
+        })
+    }
+
+    fn observe_sample_failure(&self, error: &DecodeFailure) {
+        if let Some(evidence) = self.dict.xref().evidence()
+            && let Some(kind) = error.sample_issue()
+        {
+            evidence.record(self.dict.ctx().lookup_id(), kind);
         }
     }
 
@@ -584,7 +754,14 @@ impl<'a> Stream<'a> {
         }
         let jpeg_params = prefix.params.pop().ok_or(DecodeFailure::ImageDecode)?;
         let data = self.image_input(&prefix, cancel.clone(), fits)?;
-        JpegRows::with_budget(data, &jpeg_params, params, cancel, fits)
+        JpegRows::with_budget(
+            data,
+            &jpeg_params,
+            params,
+            self.dict.xref().evidence().is_some(),
+            cancel,
+            fits,
+        )
     }
 
     /// Opens a forward reader of the stream's data filters.
@@ -592,7 +769,11 @@ impl<'a> Stream<'a> {
         &self,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Result<DecodedReader<'a>, DecodeFailure> {
-        self.forward(&self.data_filters(), cancel, false)
+        self.forward(
+            &self.data_filters(),
+            cancel,
+            self.dict.xref().evidence().is_some(),
+        )
     }
 
     fn forward(
@@ -602,12 +783,42 @@ impl<'a> Stream<'a> {
         strict: bool,
     ) -> Result<DecodedReader<'a>, DecodeFailure> {
         let mut reader = DecodedReader::new(self.decrypted_reader()?, cancel, strict);
+        if strict && self.dict.ctx().evidence().is_some() {
+            reader.check_framing(None);
+        }
         for (filter, params) in filters.filters.iter().zip(&filters.params) {
             reader
                 .add(*filter, params, None, filters.fax_height)
                 .ok_or(DecodeFailure::StreamDecode)?;
         }
         Ok(reader)
+    }
+
+    pub(crate) fn structural_data(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        let Some(attempt) = self.dict.ctx().evidence() else {
+            return self.decoded_data();
+        };
+        let filters = self.data_filters();
+        let result = if filters.filters.is_empty() {
+            self.raw_data_with_budget(&|n| n <= attempt.1)
+                .and_then(|bytes| {
+                    if bytes.len() <= attempt.1 {
+                        Ok(bytes)
+                    } else {
+                        Err(DecodeFailure::Budget)
+                    }
+                })
+        } else {
+            self.forward(&filters, None, true)
+                .and_then(|mut reader| reader.collect_strict(None, &|n| n <= attempt.1))
+                .map(Cow::Owned)
+        };
+        if let Err(error) = &result
+            && let Some(issue) = error.sample_issue()
+        {
+            attempt.record(self.dict.ctx().lookup_id(), issue);
+        }
+        result
     }
 
     /// Decodes all data filters, discarding tentative output on failure.
@@ -633,6 +844,9 @@ impl<'a> Stream<'a> {
             return Ok(());
         }
 
+        if self.dict.xref().evidence().is_some() {
+            return self.forward(&filters, None, true)?.drain_strict(out);
+        }
         let mut reader = DecodedReader::new(source, None, true);
         let mut modes = Vec::new();
         for (&filter, params) in filters.filters.iter().zip(&filters.params) {
@@ -656,7 +870,7 @@ impl<'a> Stream<'a> {
                     match result {
                         Ok(()) => break,
                         Err(DecodeFailure::StreamDecode) => {
-                            mode = retry.ok_or(DecodeFailure::StreamDecode)?
+                            mode = retry.ok_or(DecodeFailure::StreamDecode)?;
                         }
                         Err(error) => return Err(error),
                     }
@@ -690,7 +904,8 @@ impl<'a> Stream<'a> {
     ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         let mut reader = self.forward(filters, cancel.clone(), strict)?;
         match reader.collect_strict(hint, fits) {
-            Err(DecodeFailure::StreamDecode) if reader.retry().is_some() => {}
+            Err(DecodeFailure::StreamDecode)
+                if self.dict.xref().evidence().is_none() && reader.retry().is_some() => {}
             result => return result.map(Cow::Owned),
         }
         drop(reader);
@@ -742,10 +957,11 @@ impl<'a> Stream<'a> {
         if let Some(captured) = self.dict.decoding() {
             return captured.external;
         }
-        matches!(
-            self.dict.get::<Object<'_>>(F),
-            Some(Object::String(_) | Object::Dict(_))
-        )
+        !self.dict.is_inline_image()
+            && matches!(
+                self.dict.get::<Object<'_>>(F),
+                Some(Object::String(_) | Object::Dict(_))
+            )
     }
 
     fn is_xref_stream(&self) -> bool {
@@ -891,6 +1107,7 @@ impl<'a> Stream<'a> {
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         self.decode(DecodeTarget::Image(image_params, false))
+            .inspect_err(|error| self.observe_sample_failure(error))
     }
 
     /// Decodes a gray image, allowing terminal fax samples to be expanded to eight bits.
@@ -900,6 +1117,7 @@ impl<'a> Stream<'a> {
         params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         self.decode(DecodeTarget::Image(params, true))
+            .inspect_err(|error| self.observe_sample_failure(error))
     }
 
     pub(crate) fn decoded_page_content(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
@@ -911,6 +1129,7 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
 
+        let strict = self.dict.xref().evidence().is_some();
         let mut filters_and_params = self.data_filters();
         let first_image = filters_and_params.filters.iter().position(Filter::is_image);
         let image_params = match target {
@@ -921,7 +1140,7 @@ impl<'a> Stream<'a> {
                     } else {
                         self.collect_filters(
                             &filters_and_params,
-                            false,
+                            strict,
                             None,
                             params.sample_bytes(),
                         )?
@@ -937,7 +1156,7 @@ impl<'a> Stream<'a> {
                     let stored = if filters_and_params.filters.is_empty() {
                         self.try_raw_data()?
                     } else {
-                        self.collect_filters(&filters_and_params, false, None, None)?
+                        self.collect_filters(&filters_and_params, strict, None, None)?
                     };
                     #[cfg(feature = "images")]
                     if _luma
@@ -945,11 +1164,16 @@ impl<'a> Stream<'a> {
                         && !params.is_indexed
                         && self.expand_fax()
                     {
-                        return crate::filter::ccitt::Fax::new(&options, params.height, None)
-                            .decode(&stored, crate::filter::ccitt::FaxRows::Luma8)
-                            .ok_or(DecodeFailure::ImageDecode);
+                        return crate::filter::ccitt::Fax::new(
+                            &options,
+                            params.height,
+                            strict,
+                            None,
+                        )
+                        .decode(&stored, crate::filter::ccitt::FaxRows::Luma8)
+                        .ok_or(DecodeFailure::ImageDecode);
                     }
-                    return filter.apply(&stored, &options, params, false);
+                    return filter.apply(&stored, &options, params, false, strict);
                 }
                 _ => params,
             },
@@ -971,6 +1195,7 @@ impl<'a> Stream<'a> {
                 params,
                 image_params,
                 matches!(target, DecodeTarget::PageContent),
+                strict,
             )?;
             current = Some(new);
         }
@@ -1111,8 +1336,8 @@ impl OwnedStream {
 impl OwnedInner {
     fn get(&self) -> Option<Stream<'_>> {
         match self {
-            OwnedInner::Indirect { xref, id } => xref.get::<Stream<'_>>(*id),
-            OwnedInner::Inline { xref, dict, data } => {
+            Self::Indirect { xref, id } => xref.get::<Stream<'_>>(*id),
+            Self::Inline { xref, dict, data } => {
                 let dict = Reader::new(dict)
                     .read_with_context::<InlineImageDict<'_>>(&ReaderContext::new(xref, true))?;
                 Some(Stream::new(data, dict.get_dict().clone()))
@@ -1168,6 +1393,15 @@ pub enum DecodeFailure {
     Budget,
     /// Decoding was cancelled.
     Cancelled,
+    /// The JPEG frame disagrees with the dimensions specified by the PDF.
+    JpegDimensions {
+        /// The PDF dictionary's width and height.
+        declared: (u32, u32),
+        /// The JPEG frame's width and height.
+        coded: (u32, u32),
+    },
+    /// Number of zero fill bits following a complete Huffman code.
+    JpegZeroPadding(u8),
     /// An image stream failed to decode.
     ImageDecode,
     /// A data stream failed to decode.
@@ -1176,6 +1410,19 @@ pub enum DecodeFailure {
     Decryption,
     /// An unknown failure occurred.
     Unknown,
+}
+
+impl DecodeFailure {
+    fn sample_issue(self) -> Option<ReadIssue> {
+        match self {
+            Self::Budget => Some(ReadIssue::MemoryBudget),
+            Self::Cancelled => None,
+            Self::JpegDimensions { declared, coded } => {
+                Some(ReadIssue::JpegDimensions { declared, coded })
+            }
+            _ => Some(ReadIssue::InvalidSamples),
+        }
+    }
 }
 
 /// An image color space.
@@ -1495,11 +1742,13 @@ mod tests {
 
     #[test]
     fn inline_filter_abbreviation_still_decodes() {
-        let mut r = Reader::new(b"<< /F /AHx >>");
+        let mut r = Reader::new(b"/F /AHx /DP << /Columns 3 >> ID");
         let dict = r
-            .read_with_context::<crate::object::Dict<'_>>(&ReaderContext::dummy())
+            .read_with_context::<super::InlineImageDict<'_>>(&ReaderContext::dummy())
             .unwrap();
-        let stream = Stream::new(b"41>", dict);
+        let stream = Stream::new(b"41>", dict.get_dict().clone());
+        let filter = stream.filter_entries().entries().next().unwrap();
+        assert_eq!(filter.params().get::<u32>(b"Columns"), Some(3));
 
         assert_eq!(stream.decoded().unwrap().as_ref(), b"A");
     }

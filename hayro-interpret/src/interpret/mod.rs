@@ -125,6 +125,7 @@ pub fn interpret_page_with_annotations<'a, D: Device<'a>>(
     device: &mut D,
     annotations: impl FnOnce(&mut Context<'a>, &mut D),
 ) {
+    let parent = std::mem::replace(&mut context.content_owner, page.obj_id());
     let content = context.settings.render_content;
     if content.contains(RenderContent::PAGE) {
         interpret(page.typed_operations(), page.resources(), context, device);
@@ -132,6 +133,7 @@ pub fn interpret_page_with_annotations<'a, D: Device<'a>>(
     if content.contains(RenderContent::ANNOTATIONS) && page.raw().contains_key(ANNOTS) {
         annotations(context, device);
     }
+    context.content_owner = parent;
 }
 
 /// Draw a placed annotation form into the current page context.
@@ -559,7 +561,14 @@ pub fn interpret<'a>(
                         Object::String(text) => {
                             text::append_text_string(context, resources, &text);
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(evidence) = context.xref.evidence() {
+                                evidence.record(
+                                    context.content_owner,
+                                    hayro_syntax::evidence::ReadIssue::LostText,
+                                );
+                            }
+                        }
                     }
                 }
                 text::show_glyph_run(context, device);
@@ -636,6 +645,11 @@ pub fn interpret<'a>(
                     {
                         last_form = Some((x.0.clone(), reused.then_some(form)));
                     }
+                } else if let Some(evidence) = context.xref.evidence() {
+                    evidence.record(
+                        context.content_owner,
+                        hayro_syntax::evidence::ReadIssue::MissingXObject,
+                    );
                 }
             }
             TypedInstruction::InlineImage(i) => {

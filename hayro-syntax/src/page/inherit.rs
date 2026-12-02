@@ -127,6 +127,18 @@ impl<'t, 'a> Lookups<'t, 'a> {
         start: &Start<'a, '_>,
         key: Inheritable,
     ) -> Result<Option<Object<'a>>, InheritanceError> {
+        if self.xref.evidence().is_some()
+            && let Some(under) = start.under
+        {
+            let (value, lost) = self.own(start.dict, key);
+            self.xref.note(lost);
+            if value.is_some() {
+                return Ok(value);
+            }
+            let (value, lost) = self.through_listing(under, key);
+            self.xref.note(lost);
+            return Ok(value);
+        }
         let mut outcome = self.chain(start, key);
         if matches!(outcome.reach, Reach::Loop) && self.repaired.is_none() {
             self.xref.note(outcome.lost);

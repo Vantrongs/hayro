@@ -4,6 +4,7 @@ use crate::font::{Glyph, GlyphRun, PositionedGlyph, UNITS_PER_EM, get_glyph};
 use crate::interpret::state::TextStateFont;
 use crate::{DrawMode, FillRule};
 use hayro_cmap::WritingMode;
+use hayro_syntax::evidence::ReadIssue;
 use hayro_syntax::object;
 use hayro_syntax::page::Resources;
 use kurbo::{Affine, BezPath};
@@ -28,6 +29,13 @@ pub(crate) fn append_text_string<'a>(
     resources: &Resources<'a>,
     text: &object::String<'_>,
 ) {
+    let evidence = ctx.xref.evidence();
+    if !text.as_bytes().is_empty()
+        && !matches!(ctx.text_state().font, Some(TextStateFont::Font(_)))
+        && let Some(evidence) = evidence
+    {
+        evidence.record(ctx.content_owner, ReadIssue::MissingFont);
+    }
     let Some(font) = ctx.text_state().font.clone() else {
         return;
     };
@@ -39,7 +47,12 @@ pub(crate) fn append_text_string<'a>(
 
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {
-        let (code, adv) = font.read_code(bytes, cur_idx);
+        let (code, adv) = font.try_read_code(bytes, cur_idx).unwrap_or_else(|| {
+            if let Some(evidence) = evidence {
+                evidence.record(ctx.content_owner, ReadIssue::LostText);
+            }
+            (0, 1)
+        });
         cur_idx += adv;
 
         if show_glyphs && (ctx.ocg_state.is_visible() || ctx.text_state().render_mode.clips()) {
@@ -51,6 +64,11 @@ pub(crate) fn append_text_string<'a>(
                 * Affine::scale_non_uniform(font.glyph_stretch(glyph_id, code), 1.0);
             let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
 
+            if let Some(evidence) = evidence
+                && glyph.as_unicode().is_none()
+            {
+                evidence.record(ctx.content_owner, ReadIssue::LostText);
+            }
             ctx.glyph_scratch.push(PositionedGlyph { glyph, transform });
         }
 
@@ -89,6 +107,15 @@ pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device
             glyphs: &ctx.glyph_scratch,
             writing_mode,
         };
+
+        if ctx.ocg_state.is_visible()
+            && !matches!(
+                render_mode,
+                TextRenderingMode::Invisible | TextRenderingMode::Clip
+            )
+        {
+            device.observe_glyph_run(&run, ctx.ctm());
+        }
 
         let clip_path = if render_mode.clips() && !matches!(&*run.glyphs[0], Glyph::Type3(_)) {
             let mut clip_path = BezPath::new();

@@ -14,7 +14,7 @@ use crate::{
 };
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
-use hayro_syntax::object::Name;
+use hayro_syntax::object::{Name, ObjectIdentifier};
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
@@ -61,6 +61,7 @@ pub struct Context<'a> {
     pub(crate) settings: InterpreterSettings,
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) xref: &'a XRef,
+    pub(crate) content_owner: Option<ObjectIdentifier>,
     pub(crate) ocg_state: OcgState,
     nesting_depth: u32,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
@@ -98,6 +99,7 @@ impl<'a> Context<'a> {
             stack: StateStack::new(state),
             settings,
             xref,
+            content_owner: None,
             root_transforms: vec![initial_transform],
             last_point: Point::default(),
             sub_path_start: Point::default(),

@@ -15,6 +15,66 @@ use crate::sync::CancelArc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use zune_jpeg::{JpegDecoder, ScanlineReadStatus, ScanlineStatus};
 
+pub(crate) mod restart;
+
+pub(crate) fn verify(
+    data: &[u8],
+    options: &Dict<'_>,
+    params: &ImageDecodeParams,
+    fits: &dyn Fn(usize) -> bool,
+    rows: &mut dyn FnMut(&[u8]),
+) -> Result<usize, DecodeFailure> {
+    let (frame, intervals) = restart::verified_frame(data, options, params, fits)?;
+    let held = match &frame {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(v) => v.capacity(),
+    };
+    read_complete(
+        &frame,
+        options,
+        params,
+        None,
+        &|n| fits(n.saturating_add(held)),
+        rows,
+    )?;
+    Ok(intervals)
+}
+
+fn read_complete(
+    data: &[u8],
+    options: &Dict<'_>,
+    params: &ImageDecodeParams,
+    target: Option<(u32, u32)>,
+    fits: &dyn Fn(usize) -> bool,
+    rows: &mut dyn FnMut(&[u8]),
+) -> Result<(), DecodeFailure> {
+    let mut reader = JpegRows::header(
+        Cow::Borrowed(data),
+        options,
+        params,
+        true,
+        None,
+        target,
+        fits,
+    )?
+    .start(fits)?;
+    let stride = reader.stride();
+    let mut row = Vec::new();
+    super::reserve_with_budget(&mut row, stride, |n| {
+        fits(n.saturating_add(reader.retained_bytes()))
+    })?;
+    row.resize(stride, 0);
+    let mut height = 0;
+    while reader.try_read(&mut row)? != 0 {
+        rows(&row);
+        height += 1;
+    }
+    if height != reader.metadata().height {
+        return Err(DecodeFailure::ImageDecode);
+    }
+    Ok(())
+}
+
 /// A forward reader of native JPEG samples after the PDF color transform.
 pub struct JpegRows<'a> {
     decoder: JpegDecoder<ZCursor<Cow<'a, [u8]>>>,
@@ -23,6 +83,7 @@ pub struct JpegRows<'a> {
     workspace: usize,
     incomplete_single_scan: bool,
     finished: bool,
+    eoi: Option<usize>,
     owned_input_bytes: usize,
 }
 
@@ -30,24 +91,29 @@ pub(crate) fn decode(
     data: &[u8],
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
-) -> Option<FilterResult<'static>> {
+    strict: bool,
+) -> Result<FilterResult<'static>, DecodeFailure> {
+    let invalid = DecodeFailure::ImageDecode;
     let open = || {
         JpegRows::header(
             Cow::Borrowed(data),
             params,
             image_params,
+            strict,
             None,
             None,
             &|_| true,
         )
-        .ok()
     };
     let mut rows = open()?;
-    let frame_bytes = rows.stride.checked_mul(rows.decoder.dimensions()?.1)?;
-    if data.len() >= frame_bytes.div_ceil(16) {
-        return rows.decode_whole();
+    let frame_bytes = rows
+        .stride
+        .checked_mul(rows.decoder.dimensions().ok_or(invalid)?.1)
+        .ok_or(invalid)?;
+    if strict || data.len() >= frame_bytes.div_ceil(16) {
+        return rows.decode_whole().ok_or(invalid);
     }
-    let mut output = alloc::vec![0; rows.stride.checked_mul(16)?];
+    let mut output = alloc::vec![0; rows.stride.checked_mul(16).ok_or(invalid)?];
     let mut hint = Some(frame_bytes);
     let mut samples = Vec::new();
     loop {
@@ -58,16 +124,18 @@ pub(crate) fn decode(
                 super::reserve_observed(&mut samples, &mut hint);
             }
             None if samples.len() < frame_bytes.div_ceil(16) => {
-                return (!samples.is_empty()).then(|| rows.result(samples));
+                return (!samples.is_empty())
+                    .then(|| rows.result(samples))
+                    .ok_or(invalid);
             }
             None => {
                 drop(samples);
                 drop(rows);
-                return open()?.decode_whole();
+                return open()?.decode_whole().ok_or(invalid);
             }
         }
     }
-    Some(rows.result(samples))
+    Ok(rows.result(samples))
 }
 
 impl<'a> JpegRows<'a> {
@@ -78,26 +146,28 @@ impl<'a> JpegRows<'a> {
         image_params: &ImageDecodeParams,
         cancel: Option<CancelArc<AtomicBool>>,
     ) -> Option<Self> {
-        Self::with_budget(data, params, image_params, cancel, &|_| true).ok()
+        Self::with_budget(data, params, image_params, false, cancel, &|_| true).ok()
     }
 
     pub(crate) fn with_budget(
         data: Cow<'a, [u8]>,
         params: &Dict<'_>,
         image_params: &ImageDecodeParams,
+        strict: bool,
         cancel: Option<CancelArc<AtomicBool>>,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<Self, DecodeFailure> {
         let target = image_params
             .target_dimension
             .filter(|_| !image_params.has_color_key && !image_params.is_indexed);
-        Self::header(data, params, image_params, cancel, target, fits)?.start(fits)
+        Self::header(data, params, image_params, strict, cancel, target, fits)?.start(fits)
     }
 
     pub(crate) fn header(
         mut data: Cow<'a, [u8]>,
         params: &Dict<'_>,
         image_params: &ImageDecodeParams,
+        strict: bool,
         cancel: Option<CancelArc<AtomicBool>>,
         target: Option<(u32, u32)>,
         fits: &dyn Fn(usize) -> bool,
@@ -110,6 +180,11 @@ impl<'a> JpegRows<'a> {
         let dims = data.get(sof + 5..sof + 9).ok_or(invalid)?;
         let height = u16::from_be_bytes([dims[0], dims[1]]);
         let width = u16::from_be_bytes([dims[2], dims[3]]);
+        let coded = (u32::from(width), u32::from(height));
+        let declared = (image_params.width, image_params.height);
+        if strict && coded != declared {
+            return Err(DecodeFailure::JpegDimensions { declared, coded });
+        }
         let repair =
             u32::from(width) * u32::from(height) > image_params.width * image_params.height;
         let owned_input_bytes = match &data {
@@ -126,14 +201,21 @@ impl<'a> JpegRows<'a> {
             bytes[sof + 7..sof + 9].copy_from_slice(&(image_params.width as u16).to_be_bytes());
         }
         // Suspension preserves short rows in truncated single-scan images.
-        let incomplete_single_scan = !data.ends_with(&[0xff, 0xd9])
+        let eoi = strict.then(|| pdf_jpeg_bytes(&data).len());
+        let incomplete_single_scan = !strict
+            && !data.ends_with(&[0xff, 0xd9])
             && matches!(data[sof + 1], 0xc0 | 0xc1)
             && find_marker(&data[sof..], true).and_then(|i| data.get(sof + i + 4))
                 == data.get(sof + 9);
         let components = *data.get(sof + 9).ok_or(invalid)?;
-        let options = DecoderOptions::default()
-            .set_max_width(u16::MAX as usize)
-            .set_max_height(u16::MAX as usize);
+        let defaults = DecoderOptions::default();
+        let options = if strict {
+            defaults.set_strict_mode(true)
+        } else {
+            defaults
+        }
+        .set_max_width(u16::MAX as usize)
+        .set_max_height(u16::MAX as usize);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
         if let Some(cancel) = cancel {
             decoder.set_cancel(move || cancel.load(Ordering::Relaxed));
@@ -203,6 +285,7 @@ impl<'a> JpegRows<'a> {
             workspace: header_bytes,
             incomplete_single_scan,
             finished: false,
+            eoi,
             owned_input_bytes,
         })
     }
@@ -258,6 +341,9 @@ impl<'a> JpegRows<'a> {
 
     fn decode_whole(mut self) -> Option<FilterResult<'static>> {
         let mut data = self.decoder.decode().ok()?;
+        if self.eoi.is_some() && self.eoi != self.decoder.eoi_offset() {
+            return None;
+        }
         transform(self.colorspace, &mut data);
         Some(self.result(data))
     }
@@ -269,28 +355,37 @@ impl<'a> JpegRows<'a> {
 
     /// Reads complete rows, returning their count, zero at EOF, or None on failure.
     pub fn read(&mut self, output: &mut [u8]) -> Option<usize> {
+        self.try_read(output).ok()
+    }
+
+    fn try_read(&mut self, output: &mut [u8]) -> Result<usize, DecodeFailure> {
         if output.len() < self.stride {
-            return None;
+            return Err(DecodeFailure::ImageDecode);
         }
         if self.finished {
-            return Some(0);
+            return Ok(0);
         }
         let stride = self.stride;
         let mut session = self.session();
-        let status = session.read_scanlines(output, stride).ok()?;
+        let status = session
+            .read_scanlines(output, stride)
+            .map_err(decode_failure)?;
         let finished = status == ScanlineReadStatus::Complete;
-        if finished && session.finish().ok()? != ScanlineStatus::Complete {
-            return None;
+        if finished && session.finish().map_err(decode_failure)? != ScanlineStatus::Complete {
+            return Err(DecodeFailure::ImageDecode);
         }
         drop(session);
+        if finished && self.eoi.is_some() && self.eoi != self.decoder.eoi_offset() {
+            return Err(DecodeFailure::ImageDecode);
+        }
         self.finished = finished;
         match status {
             ScanlineReadStatus::RowsProcessed { rows } if rows > 0 => {
                 transform(self.colorspace, &mut output[..rows * self.stride]);
-                Some(rows)
+                Ok(rows)
             }
-            ScanlineReadStatus::Complete if finished => Some(0),
-            _ => None,
+            ScanlineReadStatus::Complete if finished => Ok(0),
+            _ => Err(DecodeFailure::ImageDecode),
         }
     }
 
@@ -325,6 +420,7 @@ impl<'a> JpegRows<'a> {
 fn decode_failure(error: zune_jpeg::errors::DecodeErrors) -> DecodeFailure {
     use zune_jpeg::errors::DecodeErrors;
     match error {
+        DecodeErrors::ZeroPadding(bits) => DecodeFailure::JpegZeroPadding(bits),
         DecodeErrors::Cancelled => DecodeFailure::Cancelled,
         DecodeErrors::FormatStatic("Scanline workspace size overflow") => DecodeFailure::Budget,
         _ => DecodeFailure::ImageDecode,
@@ -384,4 +480,12 @@ fn find_marker(data: &[u8], sos: bool) -> Option<usize> {
     }
 
     None
+}
+
+pub(crate) fn pdf_jpeg_bytes(data: &[u8]) -> &[u8] {
+    let end = data
+        .iter()
+        .rposition(|b| !crate::trivia::is_white_space_character(*b))
+        .map_or(0, |i| i + 1);
+    &data[..end]
 }

@@ -30,6 +30,7 @@ pub(crate) struct Listed<'a> {
 }
 
 pub(crate) struct Node<'a> {
+    key: Key<'a>,
     pub(crate) dict: Dict<'a>,
     pub(crate) above: Option<u32>,
     pub(crate) last: u32,
@@ -167,6 +168,7 @@ struct Frame {
     at: usize,
     page: usize,
     node: u32,
+    first_page: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -197,6 +199,15 @@ pub(crate) fn walk<'a>(
         root: Some(root_key),
         ..Tree::default()
     };
+    if let Some(evidence) = xref.evidence()
+        && (root.get_single::<Name<'_>>(TYPE).as_deref() != Some(PAGES)
+            || root.contains_key(b"Parent"))
+    {
+        evidence.record(
+            id.or(root.ctx().lookup_id()),
+            crate::evidence::ReadIssue::PageTree,
+        );
+    }
     if !root.contains_key(KIDS) && !is_node(xref, &root) {
         let page = Listed {
             id,
@@ -218,7 +229,8 @@ pub(crate) fn walk<'a>(
                      stack: &mut Vec<Frame>,
                      key: Key<'a>,
                      dict: Dict<'a>,
-                     above: Option<u32>| {
+                     above: Option<u32>,
+                     first_page: usize| {
         let node = tree.nodes.len() as u32;
         let kids = arrays.of(xref, &dict, |array| {
             all_kids.push(Kids {
@@ -229,7 +241,13 @@ pub(crate) fn walk<'a>(
             });
             all_kids.len() as u32 - 1
         });
+        if kids.is_none()
+            && let Some(evidence) = xref.evidence()
+        {
+            evidence.record(dict.ctx().lookup_id(), crate::evidence::ReadIssue::PageTree);
+        }
         tree.nodes.push(Node {
+            key,
             dict,
             above,
             last: node,
@@ -241,11 +259,20 @@ pub(crate) fn walk<'a>(
                 at: 0,
                 page: 0,
                 node,
+                first_page,
             });
         }
     };
 
-    enter(&mut tree, &mut all_kids, &mut stack, root_key, root, None);
+    enter(
+        &mut tree,
+        &mut all_kids,
+        &mut stack,
+        root_key,
+        root,
+        None,
+        0,
+    );
     while let Some(frame) = stack.last_mut() {
         let kids = &mut all_kids[frame.kids as usize];
         if frame.at < kids.read {
@@ -264,6 +291,20 @@ pub(crate) fn walk<'a>(
         let Some(item) = item else {
             kids.done = true;
             let node = frame.node;
+            if let Some(evidence) = xref.evidence() {
+                let dict = &tree.nodes[node as usize].dict;
+                let declared = dict
+                    .get_single::<crate::object::Number>(b"Count")
+                    .filter(|n| n.is_integer())
+                    .map(|n| n.as_i64());
+                let actual = pages.len() - frame.first_page;
+                if declared.and_then(|n| usize::try_from(n).ok()) != Some(actual) {
+                    evidence.record(
+                        dict.ctx().lookup_id(),
+                        crate::evidence::ReadIssue::PageCount { declared, actual },
+                    );
+                }
+            }
             stack.pop();
             tree.nodes[node as usize].last = tree.nodes.len() as u32 - 1;
             continue;
@@ -272,6 +313,16 @@ pub(crate) fn walk<'a>(
         frame.at += 1;
         let under = frame.node;
         let ((id, dict), lost) = xref.watch(|| entry(xref, item));
+        if let Some(evidence) = xref.evidence()
+            && dict.as_ref().is_none_or(|d| {
+                !matches!(
+                    d.get_single::<Name<'_>>(TYPE).as_deref(),
+                    Some(PAGE | PAGES)
+                )
+            })
+        {
+            evidence.record(id, crate::evidence::ReadIssue::PageTree);
+        }
         if dict.is_none() && xref.is_repaired() && lost.is_none() {
             continue;
         }
@@ -289,7 +340,17 @@ pub(crate) fn walk<'a>(
                 let key = Key::of(id, &dict);
                 // A node is met again where the walk read it before.
                 if !tree.read.contains_key(&key) {
-                    enter(&mut tree, &mut all_kids, &mut stack, key, dict, Some(under));
+                    enter(
+                        &mut tree,
+                        &mut all_kids,
+                        &mut stack,
+                        key,
+                        dict,
+                        Some(under),
+                        pages.len(),
+                    );
+                } else if let Some(evidence) = xref.evidence() {
+                    evidence.record(id, crate::evidence::ReadIssue::PageTree);
                 }
             }
             (dict, _) => {
@@ -301,6 +362,30 @@ pub(crate) fn walk<'a>(
                     dict,
                     under: Some(under),
                 });
+            }
+        }
+    }
+    if let Some(evidence) = xref.evidence() {
+        let compare_parent = |dict: &Dict<'a>, id, under| {
+            let parent = match dict.get_raw::<Object<'a>>(b"Parent") {
+                Some(MaybeRef::Ref(reference)) => Some(Key::Object(reference.into())),
+                Some(MaybeRef::NotRef(Object::Dict(parent))) => {
+                    Some(Key::Written(parent.content_key()))
+                }
+                _ => None,
+            };
+            if parent != Some(tree.node(under).key) {
+                evidence.record(id, crate::evidence::ReadIssue::PageTree);
+            }
+        };
+        for page in &pages {
+            if let Some(under) = page.under {
+                compare_parent(&page.dict, page.id.or(page.dict.ctx().lookup_id()), under);
+            }
+        }
+        for node in &tree.nodes {
+            if let Some(above) = node.above {
+                compare_parent(&node.dict, node.dict.ctx().lookup_id(), above);
             }
         }
     }

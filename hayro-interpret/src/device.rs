@@ -27,6 +27,9 @@ pub trait Device<'a> {
         isolated: bool,
         knockout: bool,
     );
+    /// Observes a visible text run in its current transform before paint dispatch.
+    fn observe_glyph_run(&mut self, _run: &GlyphRun<'_, 'a>, _transform: kurbo::Affine) {}
+
     /// Draw a run of positioned glyphs.
     fn draw_glyph_run(
         &mut self,
