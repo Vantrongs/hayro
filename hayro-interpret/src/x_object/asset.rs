@@ -395,11 +395,6 @@ impl ImageSource {
         self.bands.as_ref().map_or(0, Bands::retained_bytes)
     }
 
-    /// Bytes currently held on disk in rolled band spools.
-    pub fn spooled_bytes(&self) -> u64 {
-        self.bands.as_ref().map_or(0, Bands::spooled_bytes)
-    }
-
     /// Sizes a request window from its decoder layout and resampling grid.
     pub fn request_scratch(
         &self,

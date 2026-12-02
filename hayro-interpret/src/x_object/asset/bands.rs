@@ -2,67 +2,45 @@ use super::*;
 use crate::x_object::decode::{convert_band, premultiply, unblend_matte};
 use hayro_syntax::Filter;
 use hayro_syntax::object::stream::{DecodedReader, ImageData as Metadata, JpegRows};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
-use tempfile::{SpooledTempFile, spooled_tempfile};
 
 const BAND_BYTES: usize = 128 * 1024;
 
-enum Spool {
-    File(SpooledTempFile),
-    Window { base: u64, data: Vec<u8> },
+#[derive(Default)]
+struct Window {
+    base: u64,
+    data: Vec<u8>,
 }
 
-impl Spool {
+impl Window {
     fn append(&mut self, offset: u64, start: u64, end: u64, chunk: &[u8]) {
-        if let Self::File(file) = self {
-            if file
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| file.write_all(chunk))
-                .is_ok()
-            {
-                return;
-            }
-            *self = Self::Window {
-                base: offset,
-                data: Vec::new(),
-            };
+        let discard = start.saturating_sub(self.base).min(self.data.len() as u64) as usize;
+        self.data.drain(..discard);
+        let skip = start.saturating_sub(offset).min(chunk.len() as u64) as usize;
+        self.base += (discard + skip) as u64;
+        let needed = self.data.len() + chunk.len() - skip;
+        if needed > self.data.capacity() {
+            let capacity = self
+                .data
+                .capacity()
+                .saturating_mul(2)
+                .min((end - self.base) as usize);
+            self.data
+                .reserve_exact(capacity.max(needed) - self.data.len());
         }
-        if let Self::Window { base, data } = self {
-            let discard = start.saturating_sub(*base).min(data.len() as u64) as usize;
-            data.drain(..discard);
-            *base += discard as u64;
-            let skip = start.saturating_sub(offset).min(chunk.len() as u64) as usize;
-            *base += skip as u64;
-            let needed = data.len() + chunk.len() - skip;
-            if needed > data.capacity() {
-                let capacity = data
-                    .capacity()
-                    .saturating_mul(2)
-                    .min((end - *base) as usize);
-                data.reserve_exact(capacity.max(needed) - data.len());
-            }
-            data.extend_from_slice(&chunk[skip..]);
-        }
+        self.data.extend_from_slice(&chunk[skip..]);
     }
 
-    fn read(&mut self, offset: u64, target: &mut [u8]) -> Result<(), RequestError> {
-        match self {
-            Self::File(file) => file
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| file.read_exact(target))
-                .map_err(|_| RequestError::Failed),
-            Self::Window { base, data } => {
-                let at = usize::try_from(offset.checked_sub(*base).ok_or(RequestError::Failed)?)
-                    .map_err(|_| RequestError::Failed)?;
-                target.copy_from_slice(
-                    data.get(at..)
-                        .and_then(|s| s.get(..target.len()))
-                        .ok_or(RequestError::Failed)?,
-                );
-                Ok(())
-            }
-        }
+    fn read(&self, offset: u64, target: &mut [u8]) -> Result<(), RequestError> {
+        let at = usize::try_from(offset.checked_sub(self.base).ok_or(RequestError::Failed)?)
+            .map_err(|_| RequestError::Failed)?;
+        target.copy_from_slice(
+            self.data
+                .get(at..)
+                .and_then(|s| s.get(..target.len()))
+                .ok_or(RequestError::Failed)?,
+        );
+        Ok(())
     }
 }
 
@@ -90,7 +68,7 @@ pub(super) struct Bands {
     target: Option<(u32, u32)>,
 
     token: Arc<AtomicBool>,
-    spool: Spool,
+    window: Window,
     bytes: u64,
     eof: bool,
     stride: usize,
@@ -264,7 +242,7 @@ impl Bands {
             token,
             scratch: Vec::new(),
 
-            spool: Spool::File(spooled_tempfile(BAND_BYTES)),
+            window: Window::default(),
             bytes: 0,
             eof: false,
             stride,
@@ -294,10 +272,8 @@ impl Bands {
             return 0;
         }
         self.decoder_scratch.saturating_add(
-            BAND_BYTES.min(
-                self.stride
-                    .saturating_mul(self.layout.image.height as usize),
-            ),
+            self.stride
+                .saturating_mul(self.band_rows().min(self.layout.image.height as usize)),
         )
     }
 
@@ -358,30 +334,19 @@ impl Bands {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        let storage = match &self.spool {
-            Spool::File(file) if file.is_rolled() => 0,
-            Spool::File(_) => usize::try_from(self.bytes).unwrap_or(usize::MAX),
-            Spool::Window { data, .. } => data.capacity(),
-        };
         let producer_bytes = self.reader.with_dependent(|_, r| match r {
             Producer::Packed(bytes) => bytes.capacity(),
             Producer::Jpeg(jpeg) => jpeg.retained_bytes(),
             Producer::Filter(f) => size_of_val(&**f) + f.retained_bytes(),
             _ => 0,
         });
-        storage
+        self.window
+            .data
+            .capacity()
             .saturating_add(size_of::<Self>())
             .saturating_add(self.scratch.capacity())
             .saturating_add(producer_bytes)
             .saturating_add(self.mask.as_ref().map_or(0, |m| m.retained_bytes()))
-    }
-
-    pub(super) fn spooled_bytes(&self) -> u64 {
-        let storage = match &self.spool {
-            Spool::File(file) if file.is_rolled() => self.bytes,
-            _ => 0,
-        };
-        storage.saturating_add(self.mask.as_ref().map_or(0, |m| m.spooled_bytes()))
     }
 
     fn advance(
@@ -397,9 +362,7 @@ impl Bands {
 
         let end_bytes = u64::from(end).saturating_mul(self.stride as u64);
         let start = u64::from(first) * self.stride as u64;
-        if let Spool::Window { base, data } = &mut self.spool
-            && start < *base
-        {
+        if start < self.window.base {
             self.reader
                 .with_dependent_mut(|_, producer| *producer = Producer::Finished);
             self.reader = Self::producer(obj, &self.token, self.target, &|n| {
@@ -408,8 +371,8 @@ impl Bands {
             .0;
             self.bytes = 0;
             self.eof = false;
-            *base = 0;
-            data.clear();
+            self.window.base = 0;
+            self.window.data.clear();
         }
         let read_size = (self.stride * self.band_rows())
             .min(usize::try_from(end_bytes.saturating_sub(self.bytes)).unwrap_or(usize::MAX));
@@ -445,14 +408,12 @@ impl Bands {
             if n == 0 {
                 self.eof = true;
             } else {
-                self.spool
+                self.window
                     .append(self.bytes, start, end_bytes, &self.scratch[..n]);
                 let previous = self.bytes;
                 self.bytes += n as u64;
                 advanced = (self.bytes / self.stride as u64 - previous / self.stride as u64) as u32;
-                if self.bytes < end_bytes
-                    || matches!(&self.spool, Spool::Window { base, .. } if start < *base)
-                {
+                if self.bytes < end_bytes {
                     return Ok((false, advanced, inflated));
                 }
             }
@@ -523,7 +484,7 @@ impl Bands {
                     } else if let Producer::Packed(data) = r {
                         target.copy_from_slice(&data[offset as usize..offset as usize + n]);
                     } else {
-                        self.spool.read(offset, target)?;
+                        self.window.read(offset, target)?;
                     }
                     Ok(())
                 };
@@ -688,9 +649,10 @@ impl Bands {
             let finished = b
                 .reader
                 .with_dependent(|_, r| matches!(r, Producer::Finished));
-            let rewind_before = match &b.spool {
-                Spool::Window { base, .. } if !fresh => base.div_ceil(b.stride as u64),
-                _ => 0,
+            let rewind_before = if fresh {
+                0
+            } else {
+                b.window.base.div_ceil(b.stride as u64)
             };
             NativeLayout {
                 bits: b.pixel_bits,
@@ -765,6 +727,7 @@ impl NativeLayout {
 mod tests {
     use super::*;
     use crate::x_object::asset::short_rows::{image, pdf};
+    use std::io::Write;
 
     #[test]
     fn jpeg_bands_cover_the_drawing_and_release_the_decoder() {
@@ -906,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_and_failed_spill_reuse_only_approved_prefix_capacity() {
+    fn retry_and_rewind_reuse_only_approved_prefix_capacity() {
         let jpeg = include_bytes!("../../../tests/fixtures/progressive-gray.jpg");
         let mut hex = Vec::new();
         for b in jpeg {
@@ -957,9 +920,6 @@ mod tests {
         assert!(scratch(&source, 0) >= recreate);
         token.store(false, std::sync::atomic::Ordering::Relaxed);
         let first = source.request(&row(0)).unwrap().data;
-        let bad_dir = tempfile::NamedTempFile::new().unwrap();
-        source.bands.as_mut().unwrap().spool =
-            Spool::File(SpooledTempFile::new_in(0, bad_dir.path()));
         source.request(&row(511)).unwrap();
         assert!(scratch(&source, 0) >= recreate);
         assert!(scratch(&source, 511) < recreate);
@@ -984,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_spill_preserves_decoder_errors() {
+    fn window_preserves_decoder_errors() {
         let mut encoded = vec![b'0'; 3 * BAND_BYTES];
         encoded.push(b'G');
         let doc = pdf(&[("/BPC 8 /Width 2048 /Height 192 /Filter /AHx", &encoded)]);
@@ -994,9 +954,6 @@ mod tests {
             source.request_scratch(Plane::Image, (2048, 192)).unwrap()([0, 0, 2048, 192])
         };
         let before = scratch(&source);
-        let bad_dir = tempfile::NamedTempFile::new().unwrap();
-        source.bands.as_mut().unwrap().spool =
-            Spool::File(SpooledTempFile::new_in(0, bad_dir.path()));
         let result = source.request(&ImageRequest {
             plane: Plane::Image,
             grid: (2048, 192),
@@ -1008,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_and_backward_bands_survive_failed_spill() {
+    fn forward_and_backward_reads_retain_at_most_one_band() {
         let width = 2048;
         let height = 192;
         let mut encoded = Vec::new();
@@ -1020,35 +977,29 @@ mod tests {
         encoded.push(128);
         let doc = pdf(&[("/BPC 8 /Width 2048 /Height 192 /Filter /RL", &encoded)]);
         let asset = image(&doc).asset(None);
-        let bad_dir = tempfile::NamedTempFile::new().unwrap();
-        for fail in [false, true] {
-            let mut source = asset.open(None).unwrap();
-            if fail {
-                source.bands.as_mut().unwrap().spool =
-                    Spool::File(SpooledTempFile::new_in(BAND_BYTES, bad_dir.path()));
+        let mut source = asset.open(None).unwrap();
+        for (first, end, decoded) in [
+            (0, 43, 43),
+            (43, 104, 61),
+            (128, 192, 88),
+            (160, 192, 0),
+            (100, 149, 149),
+            (0, 64, 64),
+        ] {
+            let result = source
+                .request(&ImageRequest {
+                    plane: Plane::Image,
+                    grid: (width, height),
+                    window: [0, first, width, end],
+                    cancel: None,
+                })
+                .unwrap();
+            assert_eq!(result.data.len(), ((end - first) * width) as usize);
+            for (row, data) in result.data.chunks_exact(width as usize).enumerate() {
+                assert!(data.iter().all(|&v| v == first as u8 + row as u8));
             }
-            for (first, end) in [(0, 43), (43, 104), (128, 192), (100, 149), (0, 64)] {
-                let result = source
-                    .request(&ImageRequest {
-                        plane: Plane::Image,
-                        grid: (width, height),
-                        window: [0, first, width, end],
-                        cancel: None,
-                    })
-                    .unwrap();
-                assert_eq!(result.data.len(), ((end - first) * width) as usize);
-                for (row, data) in result.data.chunks_exact(width as usize).enumerate() {
-                    assert!(data.iter().all(|&v| v == first as u8 + row as u8));
-                }
-                assert!(source.checkpoint_bytes() > 0);
-            }
-            if fail {
-                let bands = &source.bands;
-                let Spool::Window { data, .. } = &bands.as_ref().unwrap().spool else {
-                    panic!("expected window after spill failure");
-                };
-                assert!(data.capacity() <= BAND_BYTES);
-            }
+            assert_eq!(result.rows_decoded, decoded);
+            assert!(source.bands.as_ref().unwrap().window.data.capacity() <= BAND_BYTES);
         }
     }
 }

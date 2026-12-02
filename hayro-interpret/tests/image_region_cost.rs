@@ -219,22 +219,7 @@ fn request_scratch_covers_filter_and_keyed_conversion_allocations() {
 }
 
 #[test]
-fn scratch_covers_a_backward_read_after_failed_spill() {
-    if std::env::var_os("HAYRO_TEST_FAILED_SPILL").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "scratch_covers_a_backward_read_after_failed_spill",
-            ])
-            .env("HAYRO_TEST_FAILED_SPILL", "1")
-            .env("TMPDIR", std::env::current_exe().unwrap())
-            .env("TMP", std::env::current_exe().unwrap())
-            .env("TEMP", std::env::current_exe().unwrap())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
+fn scratch_covers_rewinding_the_window() {
     let image = asset(
         "/Width 8192 /Height 32 /BPC 8 /Filter /FlateDecode /DecodeParms << /Columns 8192 /Predictor 12 >>",
         include_bytes!("fixtures/predicted-rows.zlib"),
