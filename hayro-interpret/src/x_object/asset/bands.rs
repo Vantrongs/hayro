@@ -417,12 +417,16 @@ impl Bands {
         true
     }
 
-    pub(super) fn plane(&self, plane: Plane) -> Option<&Self> {
-        match plane {
-            Plane::Image => Some(self),
-            Plane::Mask if self.layout.mask.is_some() => self.mask.as_deref(),
-            Plane::Mask => None,
-        }
+    pub(super) fn for_plane(&self, plane: Plane) -> [Option<&Self>; 2] {
+        let mask_plane = if self.layout.mask.is_some() {
+            Plane::Mask
+        } else {
+            Plane::Image
+        };
+        [
+            (plane == Plane::Image).then_some(self),
+            self.mask.as_deref().filter(|_| plane == mask_plane),
+        ]
     }
 
     pub(super) fn is_region_indexed(&self) -> bool {
@@ -859,13 +863,7 @@ impl Bands {
                 rows: b.band_rows(),
             }
         };
-        match (plane, &self.mask) {
-            (Plane::Mask, Some(m)) => [Some(native(m)), None],
-            (Plane::Image, Some(m)) if self.layout.mask.is_none() => {
-                [Some(native(self)), Some(native(m))]
-            }
-            _ => [Some(native(self)), None],
-        }
+        self.for_plane(plane).map(|band| band.map(native))
     }
 
     pub(super) fn request_rows(&self, plane: Plane, columns: usize) -> usize {
@@ -967,21 +965,6 @@ mod tests {
         assert!(source.is_region_indexed(Plane::Image));
         assert!(source.has_pending_overview(Plane::Image));
         source
-            .bands
-            .as_mut()
-            .unwrap()
-            .read_band(
-                Plane::Image,
-                &(0..24),
-                0..1,
-                &asset.0.samples,
-                true,
-                &|| false,
-            )
-            .unwrap();
-        assert!(source.is_region_indexed(Plane::Image));
-        assert!(source.has_pending_overview(Plane::Image));
-        source
             .request(&ImageRequest {
                 plane: Plane::Image,
                 grid: (24, 16),
@@ -994,6 +977,23 @@ mod tests {
         assert!(source.retarget_jpeg(Some((3, 2))));
         assert!(source.is_region_indexed(Plane::Image));
         assert!(!source.has_pending_overview(Plane::Image));
+
+        let mut buffered = asset.open_for_regions(None, |_| true).unwrap();
+        buffered
+            .bands
+            .as_mut()
+            .unwrap()
+            .read_band(
+                Plane::Image,
+                &(0..24),
+                0..1,
+                &asset.0.samples,
+                true,
+                &|| false,
+            )
+            .unwrap();
+        assert!(buffered.is_region_indexed(Plane::Image));
+        assert!(buffered.has_pending_overview(Plane::Image));
     }
 
     #[test]
@@ -1012,23 +1012,28 @@ mod tests {
                 .asset(None)
                 .open_for_regions(None, |_| true)
                 .unwrap();
-            assert!(!source.is_region_indexed(Plane::Image));
-            assert!(!source.has_pending_overview(Plane::Image));
             let separate = height == 3;
+            assert_eq!(source.is_region_indexed(Plane::Image), !separate);
+            assert_eq!(source.has_pending_overview(Plane::Image), !separate);
             assert_eq!(source.is_region_indexed(Plane::Mask), separate);
             assert_eq!(source.has_pending_overview(Plane::Mask), separate);
-            if separate {
-                source
-                    .request(&ImageRequest {
-                        plane: Plane::Mask,
-                        grid: (2, 2),
-                        window: [0, 0, 1, 1],
-                        cancel: None,
-                    })
-                    .unwrap();
-                assert!(source.is_region_indexed(Plane::Mask));
-                assert!(!source.has_pending_overview(Plane::Mask));
-            }
+            let (plane, window) = if separate {
+                (Plane::Mask, [0, 0, 1, 1])
+            } else {
+                (Plane::Image, [0, 0, 2, 2])
+            };
+            source
+                .request(&ImageRequest {
+                    plane,
+                    grid: (2, 2),
+                    window,
+                    cancel: None,
+                })
+                .unwrap();
+            assert_eq!(source.is_region_indexed(Plane::Image), !separate);
+            assert_eq!(source.is_region_indexed(Plane::Mask), separate);
+            assert!(!source.has_pending_overview(Plane::Image));
+            assert!(!source.has_pending_overview(Plane::Mask));
         }
     }
 

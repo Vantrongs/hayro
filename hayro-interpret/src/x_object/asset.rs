@@ -417,22 +417,14 @@ impl ImageSource {
         self.decoded.is_none()
     }
 
-    /// Whether the plane has a pending or validated JPEG region index.
+    /// Whether any producer serving the plane has a pending or validated JPEG region index.
     pub fn is_region_indexed(&self, plane: Plane) -> bool {
-        self.bands
-            .as_ref()
-            .and_then(|b| b.plane(plane))
-            .is_some_and(Bands::is_region_indexed)
+        self.plane_bands(plane).any(Bands::is_region_indexed)
     }
 
-    /// Whether the plane can still produce or supply its one-shot full-plane JPEG overview.
+    /// Whether any producer serving the plane can still supply its one-shot full-plane JPEG overview.
     pub fn has_pending_overview(&self, plane: Plane) -> bool {
-        self.allow_overview
-            && self
-                .bands
-                .as_ref()
-                .and_then(|b| b.plane(plane))
-                .is_some_and(Bands::has_pending_overview)
+        self.allow_overview && self.plane_bands(plane).any(Bands::has_pending_overview)
     }
 
     /// Bytes retained in decoder checkpoints.
@@ -578,6 +570,9 @@ impl ImageSource {
                             bands.release_overview();
                             return Err(error);
                         }
+                        if error == RequestError::Cancelled {
+                            self.allow_overview = false;
+                        }
                         self.retry_scratch =
                             Some(Box::new([Plane::Image, Plane::Mask].map(|plane| {
                                 bands.scratch_layout(plane, true, self.allow_overview)
@@ -638,6 +633,13 @@ impl ImageSource {
             rows_decoded,
             bytes_inflated,
         })
+    }
+
+    fn plane_bands(&self, plane: Plane) -> impl Iterator<Item = &Bands> {
+        self.bands
+            .iter()
+            .flat_map(move |b| b.for_plane(plane))
+            .flatten()
     }
 }
 

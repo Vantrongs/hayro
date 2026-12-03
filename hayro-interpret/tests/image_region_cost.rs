@@ -543,10 +543,17 @@ fn one_bin_full_extent_stays_within_the_cold_request_budget() {
         assert!(used.peak <= scratch, "{sampling:?}: {used:?} > {scratch}");
         assert_eq!(actual.data, expected.data);
         assert_eq!(source.retarget_jpeg(None), supported);
-        let generous = asset.open_for_regions(None, |_| true).unwrap();
+        let mut generous = asset.open_for_regions(None, |_| true).unwrap();
         let full = generous.request_scratch(req.plane, req.grid).unwrap()(req.window);
         if supported {
-            assert_eq!(full - scratch, 1024 * 1025 * 3);
+            let frame_bytes = 1024 * 1025 * 3;
+            assert_eq!(full - scratch, frame_bytes);
+            assert!(used.largest < frame_bytes);
+            assert!(generous.has_pending_overview(Plane::Image));
+            let (result, fused) = allocations::measure(|| generous.request(&req).unwrap());
+            assert_eq!(fused.largest, frame_bytes);
+            assert_eq!(result.data, expected.data);
+            assert!(!generous.has_pending_overview(Plane::Image));
         } else {
             assert_eq!(full, scratch);
             let fresh = asset.open(None).unwrap();
@@ -709,7 +716,8 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
     );
     let mut source = asset.open_for_regions(None, |_| true).unwrap();
     let token = source.cancel_token().unwrap();
-    let req = jpeg_request((1024, 1025), [1000, 1000, 1001, 1001]);
+    let crop = jpeg_request((1024, 1025), [1000, 1000, 1001, 1001]);
+    assert!(source.has_pending_overview(Plane::Image));
     let calls = std::cell::Cell::new(0);
     let poll = || {
         calls.set(calls.get() + 1);
@@ -718,7 +726,7 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
     assert!(matches!(
         source.request(&ImageRequest {
             cancel: Some(&poll),
-            ..req
+            ..crop
         }),
         Err(hayro_interpret::RequestError::Cancelled)
     ));
@@ -726,8 +734,15 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
     assert!(!source.has_pending_overview(Plane::Image));
     assert!(!source.retarget_jpeg(None));
     assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+    let req = jpeg_request((1, 1), [0, 0, 1, 1]);
+    let scratch = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
+    let frame_bytes = 1024 * 1025 * 3;
+    let (retry, used) = allocations::measure(|| source.request(&req).unwrap());
+    assert!(used.largest < frame_bytes, "{used:?}");
+    assert!(used.peak <= scratch, "{used:?} > {scratch}");
+    assert!(scratch < frame_bytes, "{scratch}");
     assert_eq!(
-        source.request(&req).unwrap().data,
+        retry.data,
         asset.open(None).unwrap().request(&req).unwrap().data
     );
     assert!(source.is_region_indexed(Plane::Image));
