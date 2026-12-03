@@ -86,6 +86,62 @@ fn shared_stamp(appearance_entries: &str) -> Pdf {
 }
 
 #[test]
+fn completed_chunks_arrive_before_later_references_are_allocated() {
+    use hayro_write::{ExtractToError, extract_to};
+    use std::{cell::Cell, io};
+
+    let source = shared_stamp("");
+    let queries = [0, 1].map(ExtractionQuery::new_page);
+    let expected = run(&source, &queries).unwrap();
+    let next = Cell::new(1);
+    let allocate = || {
+        let n = next.get();
+        next.set(n + 1);
+        Ref::new(n)
+    };
+    let mut submissions = Vec::new();
+    let mut combined = pdf_writer::Chunk::new();
+    let result = extract_to(
+        &source,
+        Box::new(allocate),
+        ChunkSettings::default(),
+        &queries,
+        &mut |chunk| {
+            submissions.push(next.get());
+            combined.extend(&chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(combined.as_bytes(), expected.chunk.as_bytes());
+    assert_eq!(result.root_refs[1].unwrap(), expected.root_refs[1].unwrap());
+    assert!(submissions[0] < *submissions.last().unwrap());
+
+    for stop in 0..submissions.len() {
+        next.set(1);
+        let mut calls = 0;
+        let error = extract_to(
+            &source,
+            Box::new(allocate),
+            ChunkSettings::default(),
+            &queries,
+            &mut |_| {
+                calls += 1;
+                if calls == stop + 1 {
+                    Err(io::Error::other("sink full"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, ExtractToError::Sink(e) if e.to_string() == "sink full"));
+        assert_eq!(calls, stop + 1);
+        assert_eq!(next.get(), submissions[stop]);
+    }
+}
+
+#[test]
 fn a_form_without_resources_takes_its_page_s() {
     let source = shared_stamp("");
     let appearance = ObjRef::new(7, 0);

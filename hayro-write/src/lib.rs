@@ -23,6 +23,7 @@ use hayro_syntax::page::{ContentError, Page, PageKey, Resources, Rotation};
 
 use hayro_syntax::xref::ContentKey;
 use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref};
+use std::io;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::rc::Rc;
@@ -39,12 +40,58 @@ pub fn extract<'a>(
     chunk_settings: ChunkSettings,
     queries: &[ExtractionQuery],
 ) -> Result<ExtractionResult, ExtractionError> {
+    let mut chunk = Chunk::with_settings(chunk_settings);
+    let result = extract_to(pdf, new_ref, chunk_settings, queries, &mut |part| {
+        chunk.extend(&part);
+        Ok(())
+    })
+    .map_err(|e| match e {
+        ExtractToError::Source(e) => e,
+        ExtractToError::Sink(_) => unreachable!("extending a chunk is infallible"),
+    })?;
+    Ok(ExtractionResult {
+        chunk,
+        root_refs: result.root_refs,
+        page_tree_parent_ref: result.page_tree_parent_ref,
+        oc_properties: result.oc_properties,
+    })
+}
+
+/// A source or sink error that prevents completing extraction.
+#[derive(Debug)]
+pub enum ExtractToError {
+    /// A required source object could not be copied.
+    Source(ExtractionError),
+    /// Writing a completed chunk failed.
+    Sink(io::Error),
+}
+
+impl From<ExtractionError> for ExtractToError {
+    fn from(error: ExtractionError) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl From<io::Error> for ExtractToError {
+    fn from(error: io::Error) -> Self {
+        Self::Sink(error)
+    }
+}
+
+/// Submit each completed chunk to the sink and return the references needed by its caller.
+pub fn extract_to(
+    pdf: &Pdf,
+    new_ref: Box<dyn FnMut() -> Ref + '_>,
+    chunk_settings: ChunkSettings,
+    queries: &[ExtractionQuery],
+    sink: &mut dyn FnMut(Chunk) -> io::Result<()>,
+) -> Result<ExtractionResult<()>, ExtractToError> {
     let pages = pdf.pages();
     if let Some(id) = pages.unreadable() {
-        return Err(ExtractionError::UnreadablePageTree(id.into()));
+        return Err(ExtractionError::UnreadablePageTree(id.into()).into());
     }
     let xref = pdf.xref();
-    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings, queries.len() > 1);
+    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings, queries.len() > 1, sink);
 
     let mut oc_properties = None;
     for query in queries {
@@ -70,13 +117,18 @@ pub fn extract<'a>(
                 write_form(obj, placement, page()?, &mut ctx)
             }
             ExtractionQueryType::CatalogEntry(key) => {
-                let reference = write_catalog_entry(key, &mut ctx);
+                let reference = write_catalog_entry(key, &mut ctx)?;
                 if key == OCPROPERTIES && xref.has_optional_content_groups() {
                     oc_properties = Some(reference);
                 }
                 Ok(reference)
             }
         });
+        let res = match res {
+            Ok(id) => Ok(id),
+            Err(ExtractToError::Source(error)) => Err(error),
+            Err(error) => return Err(error),
+        };
         if let Some(id) = lost {
             ctx.fail(match res {
                 Err(error) => error,
@@ -96,25 +148,25 @@ pub fn extract<'a>(
     });
     if single_source && oc_properties.is_none() && xref.has_optional_content_groups() {
         let (reference, lost) = xref.watch(|| write_catalog_entry(OCPROPERTIES, &mut ctx));
+        let reference = reference?;
         if let Some(id) = lost {
-            return Err(ExtractionError::Unreadable(id.into()));
+            return Err(ExtractionError::Unreadable(id.into()).into());
         }
         oc_properties = Some(reference);
     }
-    write_dependencies(pdf, &mut ctx);
+    write_dependencies(pdf, &mut ctx)?;
 
     if let Some(error) = ctx.error {
-        return Err(error);
+        return Err(error.into());
     }
-
-    let mut global_chunk = Chunk::with_settings(chunk_settings);
-
-    for chunk in &ctx.chunks {
-        global_chunk.extend(chunk);
+    if let Some(null) = ctx.null {
+        let mut chunk = Chunk::with_settings(chunk_settings);
+        chunk.indirect(null).primitive(pdf_writer::Null);
+        ctx.push(chunk)?;
     }
 
     Ok(ExtractionResult {
-        chunk: global_chunk,
+        chunk: (),
         oc_properties,
         root_refs: ctx.root_refs,
         page_tree_parent_ref: ctx.page_tree_parent_ref,
@@ -217,9 +269,9 @@ pub enum ExtractionError {
 
 /// The result of an extraction.
 #[derive(Debug)]
-pub struct ExtractionResult {
+pub struct ExtractionResult<C = Chunk> {
     /// The chunk containing all objects as well as their dependencies.
-    pub chunk: Chunk,
+    pub chunk: C,
     /// Optional content properties for a single-source catalog.
     pub oc_properties: Option<Ref>,
     /// The root references of the pages/XObject, one for each extraction query.
@@ -228,7 +280,7 @@ pub struct ExtractionResult {
     pub page_tree_parent_ref: Ref,
 }
 
-impl ExtractionResult {
+impl<C> ExtractionResult<C> {
     /// Set the page tree and optional content properties of a single-source catalog.
     pub fn write_catalog(&self, catalog: &mut pdf_writer::writers::Catalog<'_>) {
         catalog.pages(self.page_tree_parent_ref);
@@ -246,7 +298,7 @@ struct ContentCache<'a> {
 }
 
 struct ExtractionContext<'a> {
-    chunks: Vec<Chunk>,
+    sink: &'a mut dyn FnMut(Chunk) -> io::Result<()>,
     copies: hash::Map<ContentKey<'a>, Ref>,
     null: Option<Ref>,
     nothing: Option<Ref>,
@@ -272,10 +324,11 @@ impl<'a> ExtractionContext<'a> {
         pdf: &'a Pdf,
         chunk_settings: ChunkSettings,
         reuse_content: bool,
+        sink: &'a mut dyn FnMut(Chunk) -> io::Result<()>,
     ) -> Self {
         let page_tree_parent_ref = new_ref();
         Self {
-            chunks: vec![],
+            sink,
             copies: hash::Map::default(),
             null: None,
             nothing: None,
@@ -296,8 +349,8 @@ impl<'a> ExtractionContext<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, chunk: Chunk) {
-        self.chunks.push(chunk);
+    fn push(&mut self, chunk: Chunk) -> io::Result<()> {
+        (self.sink)(chunk)
     }
 
     pub(crate) fn new_ref(&mut self) -> Ref {
@@ -309,9 +362,6 @@ impl<'a> ExtractionContext<'a> {
             return null;
         }
         let null = self.new_ref();
-        let mut chunk = Chunk::with_settings(self.chunk_settings);
-        chunk.indirect(null).primitive(pdf_writer::Null);
-        self.push(chunk);
         self.null = Some(null);
         null
     }
@@ -330,43 +380,43 @@ impl<'a> ExtractionContext<'a> {
     }
 }
 
-fn write_catalog_entry(key: &[u8], ctx: &mut ExtractionContext<'_>) -> Ref {
+fn write_catalog_entry(key: &[u8], ctx: &mut ExtractionContext<'_>) -> io::Result<Ref> {
     let xref = ctx.pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
-        return ctx.null();
+        return Ok(ctx.null());
     };
     let Some(value) = catalog.get_written(key) else {
-        return ctx.null();
+        return Ok(ctx.null());
     };
     if let Written::Ref(r) = value {
-        return primitive::target(r, ctx);
+        return Ok(primitive::target(r, ctx));
     }
     let copy = ctx.new_ref();
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
     primitive::write_indirect(&value, &mut chunk, copy, ctx);
-    ctx.push(chunk);
-    copy
+    ctx.push(chunk)?;
+    Ok(copy)
 }
 
-fn write_dependencies(pdf: &Pdf, ctx: &mut ExtractionContext<'_>) {
+fn write_dependencies(pdf: &Pdf, ctx: &mut ExtractionContext<'_>) -> io::Result<()> {
     while let Some((source, copy, page)) = ctx.to_copy.pop() {
         ctx.page = page;
         let (written, lost) = pdf.xref().watch(|| {
             let object = pdf.xref().written(source.into())?;
             let mut chunk = Chunk::with_settings(ctx.chunk_settings);
             primitive::write_indirect(&object, &mut chunk, copy, ctx);
-            ctx.push(chunk);
-            Some(())
+            Some(ctx.push(chunk))
         });
         if let Some(id) = lost {
             ctx.fail(ExtractionError::UnreadablePage(page, id.into()));
         }
-        if written.is_none() {
+        if written.transpose()?.is_none() {
             // It was read when it was first referred to.
 
             ctx.fail(ExtractionError::Unreadable(source));
         }
     }
+    Ok(())
 }
 
 /// Extracts the given pages into a new PDF.
@@ -474,7 +524,7 @@ fn write_page<'a>(
     page_ref: Ref,
     page_idx: usize,
     ctx: &mut ExtractionContext<'a>,
-) -> Result<(), ExtractionError> {
+) -> Result<(), ExtractToError> {
     drawn_with(page, ctx);
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
     let key = page.key();
@@ -513,11 +563,11 @@ fn write_page<'a>(
         primitive::write(&group, pdf_page.insert(Name(GROUP)), ctx);
     }
 
-    serialize_resources(page.resources(), ctx, &mut pdf_page);
+    serialize_resources(page.resources(), ctx, &mut pdf_page)?;
 
     pdf_page.finish();
 
-    ctx.push(chunk);
+    ctx.push(chunk)?;
 
     Ok(())
 }
@@ -535,9 +585,9 @@ fn write_xobject<'a>(
     page_idx: usize,
     bbox: Option<[f64; 4]>,
     ctx: &mut ExtractionContext<'a>,
-) -> Result<Ref, ExtractionError> {
+) -> Result<Ref, ExtractToError> {
     if bbox.is_some_and(|b| b.iter().any(|x| !x.is_finite())) {
-        return Err(ExtractionError::InvalidBox(page_idx));
+        return Err(ExtractionError::InvalidBox(page_idx).into());
     }
     drawn_with(page, ctx);
     let placement = bbox.map_or(Placement::Boxes, |bbox| {
@@ -547,23 +597,26 @@ fn write_xobject<'a>(
     let copy = match ctx.page_forms.get(&key) {
         Some(copy) => *copy,
         None => {
-            let copy = copy_xobject(page, bbox, ctx);
+            let copy = match encoded_content(page, ctx.encoded.as_mut()) {
+                Ok(content) => Ok(copy_xobject(page, bbox, &content, ctx)?),
+                Err(error) => Err(error),
+            };
             ctx.page_forms.insert(key, copy);
             copy
         }
     };
-    copy.map_err(|e| ExtractionError::Content(page_idx, e))
+    copy.map_err(|e| ExtractionError::Content(page_idx, e).into())
 }
 
 fn copy_xobject<'a>(
     page: &Page<'a>,
     bbox: Option<[f64; 4]>,
+    encoded_stream: &[u8],
     ctx: &mut ExtractionContext<'a>,
-) -> Result<Ref, ContentError> {
+) -> io::Result<Ref> {
     let xobj_ref = ctx.new_ref();
-    let encoded_stream = encoded_content(page, ctx.encoded.as_mut())?;
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
-    let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
+    let mut x_object = chunk.form_xobject(xobj_ref, encoded_stream);
     x_object.deref_mut().filter(Filter::FlateDecode);
 
     if let Some(coords) = bbox {
@@ -596,7 +649,7 @@ fn copy_xobject<'a>(
         ]);
     }
 
-    serialize_resources(page.resources(), ctx, &mut x_object);
+    serialize_resources(page.resources(), ctx, &mut x_object)?;
 
     let raw_dict = page.raw();
 
@@ -605,7 +658,7 @@ fn copy_xobject<'a>(
     }
 
     x_object.finish();
-    ctx.push(chunk);
+    ctx.push(chunk)?;
 
     Ok(xobj_ref)
 }
@@ -644,12 +697,12 @@ fn write_form<'a>(
     placement: FormPlacement,
     page: &Page<'a>,
     ctx: &mut ExtractionContext<'a>,
-) -> Result<Ref, ExtractionError> {
+) -> Result<Ref, ExtractToError> {
     // Read as `Object` first: a dictionary read as a stream may pick up the data of a
     // stream after it in the file.
     let xref = ctx.pdf.xref();
     let Some(Object::Stream(stream)) = xref.get::<Object<'_>>(obj.into()) else {
-        return Err(ExtractionError::NotAStream(obj));
+        return Err(ExtractionError::NotAStream(obj).into());
     };
     // Read, so listed where it can be read.
     let body = xref
@@ -691,10 +744,10 @@ fn write_form<'a>(
     form.bbox(Rect::new(x0, y0, x1, y1));
     form.matrix(placement.matrix);
     if !own_resources {
-        serialize_resources(page.resources(), ctx, &mut form);
+        serialize_resources(page.resources(), ctx, &mut form)?;
     }
     form.finish();
-    ctx.push(chunk);
+    ctx.push(chunk)?;
 
     Ok(form_ref)
 }
@@ -707,7 +760,7 @@ fn serialize_resources<'a>(
     resources: &Resources<'a>,
     ctx: &mut ExtractionContext<'a>,
     writer: &mut pdf_writer::Dict<'_>,
-) {
+) -> io::Result<()> {
     let categories = [
         (&resources.ext_g_states, EXT_G_STATE),
         (&resources.shadings, SHADING),
@@ -717,21 +770,19 @@ fn serialize_resources<'a>(
         (&resources.fonts, FONT),
         (&resources.properties, PROPERTIES),
     ];
-    let copies = categories.map(|(category, name)| {
-        (!category.is_empty()).then(|| (name, category_copy(category, ctx)))
-    });
-    // Resource dictionary is always required (unless it can be inherited), so
-    // let's just be safe and always write it.
     let mut output = writer.insert(Name(RESOURCES)).dict();
-    for (name, copy) in copies.into_iter().flatten() {
-        output.pair(Name(name), copy);
+    for (category, name) in categories {
+        if !category.is_empty() {
+            output.pair(Name(name), category_copy(category, ctx)?);
+        }
     }
+    Ok(())
 }
 
-fn category_copy<'a>(category: &Dict<'a>, ctx: &mut ExtractionContext<'a>) -> Ref {
+fn category_copy<'a>(category: &Dict<'a>, ctx: &mut ExtractionContext<'a>) -> io::Result<Ref> {
     let key = category.content_key();
     if let Some(copy) = ctx.resource_categories.get(&key) {
-        return *copy;
+        return Ok(*copy);
     }
     let copy = ctx.new_ref();
     ctx.resource_categories.insert(key, copy);
@@ -741,8 +792,8 @@ fn category_copy<'a>(category: &Dict<'a>, ctx: &mut ExtractionContext<'a>) -> Re
         primitive::write(&obj, output.insert(Name(name.deref())), ctx);
     }
     output.finish();
-    ctx.push(chunk);
-    copy
+    ctx.push(chunk)?;
+    Ok(copy)
 }
 
 /// Compress bytes for a `FlateDecode` stream.
