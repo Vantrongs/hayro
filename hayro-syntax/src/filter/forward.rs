@@ -122,7 +122,7 @@ impl<'a> DecodedReader<'a> {
 
     /// Checks the remaining decoded rows and filter trailers.
     pub fn finish(&mut self) -> Result<(), DecodeFailure> {
-        self.drain_strict(|_| {})
+        self.drain_strict_with(|_| Ok(()))
     }
 
     /// Verifies the filter trailers and rejects any remaining decoded bytes.
@@ -304,21 +304,18 @@ impl<'a> DecodedReader<'a> {
         Ok(output)
     }
 
-    pub(crate) fn drain_strict(
+    pub(crate) fn drain_strict_with<E: From<DecodeFailure>>(
         &mut self,
-        mut consume: impl FnMut(&[u8]),
-    ) -> Result<(), DecodeFailure> {
-        self.try_drain_strict(None, |_, bytes| {
-            consume(bytes);
-            Ok(())
-        })
+        mut consume: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.try_drain_strict(None, |_, bytes| consume(bytes))
     }
 
-    fn try_drain_strict(
+    fn try_drain_strict<E: From<DecodeFailure>>(
         &mut self,
         fits: Option<&dyn Fn(usize) -> bool>,
-        mut consume: impl FnMut(&Self, &[u8]) -> Result<(), DecodeFailure>,
-    ) -> Result<(), DecodeFailure> {
+        mut consume: impl FnMut(&Self, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut buffer = [0; BLOCK];
         let mut level = self.layers.len();
         loop {
@@ -329,7 +326,7 @@ impl<'a> DecodedReader<'a> {
                         level = self.failed.unwrap() + 1;
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 };
                 if n == 0 {
                     break;
@@ -344,7 +341,7 @@ impl<'a> DecodedReader<'a> {
             level -= 1;
         }
         if self.failed.is_some() {
-            Err(DecodeFailure::StreamDecode)
+            Err(DecodeFailure::StreamDecode.into())
         } else {
             Ok(())
         }

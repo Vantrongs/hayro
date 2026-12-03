@@ -9,7 +9,7 @@ use crate::object::Name;
 use crate::object::Rect;
 use crate::object::Stream;
 use crate::object::dict::keys::*;
-use crate::object::stream::DecodeFailure;
+use crate::object::stream::{DecodeFailure, StreamError};
 use crate::object::{MaybeRef, Null, Object, ObjectIdentifier};
 use crate::reader::ReaderContext;
 use crate::sync::OnceLock;
@@ -349,20 +349,27 @@ impl<'a> Page<'a> {
         self.checked_operations
             .get_or_init(|| {
                 let mut bytes = Vec::new();
-                self.read_contents(&mut |chunk| bytes.extend_from_slice(chunk), true)
-                    .map_err(|error| {
-                        let (id, kind) = match error {
-                            ContentError::Unreadable(id) => (id, ReadIssue::PageContent),
-                            ContentError::Decode(id, DecodeFailure::Budget) => {
-                                (id, ReadIssue::MemoryBudget)
-                            }
-                            ContentError::Decode(id, _) => (id, ReadIssue::PageContent),
-                        };
-                        ReadEvidence {
-                            object: id.or(self.id),
-                            kind,
+                self.read_contents(
+                    &mut |chunk| {
+                        bytes.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                    true,
+                )
+                .map_err(StreamError::into_source)
+                .map_err(|error| {
+                    let (id, kind) = match error {
+                        ContentError::Unreadable(id) => (id, ReadIssue::PageContent),
+                        ContentError::Decode(id, DecodeFailure::Budget) => {
+                            (id, ReadIssue::MemoryBudget)
                         }
-                    })?;
+                        ContentError::Decode(id, _) => (id, ReadIssue::PageContent),
+                    };
+                    ReadEvidence {
+                        object: id.or(self.id),
+                        kind,
+                    }
+                })?;
                 crate::content::validate_operations(&bytes).map_err(|offset| ReadEvidence {
                     object: self.id,
                     kind: ReadIssue::Operation(offset),
@@ -490,14 +497,26 @@ impl<'a> Page<'a> {
 
     /// Emits each decoded content stream and the separators between array entries.
     pub fn try_page_stream_to(&self, out: &mut dyn FnMut(&[u8])) -> Result<(), ContentError> {
+        self.try_page_stream_with(&mut |bytes| {
+            out(bytes);
+            Ok(())
+        })
+        .map_err(StreamError::into_source)
+    }
+
+    /// Emits decoded contents until reading or writing a chunk fails.
+    pub fn try_page_stream_with<E>(
+        &self,
+        out: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), StreamError<ContentError, E>> {
         self.read_contents(out, self.xref().evidence().is_some())
     }
 
-    fn read_contents(
+    fn read_contents<E>(
         &self,
-        out: &mut dyn FnMut(&[u8]),
+        out: &mut dyn FnMut(&[u8]) -> Result<(), E>,
         strict_parts: bool,
-    ) -> Result<(), ContentError> {
+    ) -> Result<(), StreamError<ContentError, E>> {
         let xref = self.xref();
         let (result, lost) = xref.watch(|| {
             let resolve = |item: MaybeRef<Object<'a>>| {
@@ -508,80 +527,77 @@ impl<'a> Page<'a> {
                 }
                 Ok((id, value.unwrap_or(Object::Null(Null))))
             };
-            let emit = |id, object, spaced, out: &mut dyn FnMut(&[u8])| match object {
-                Object::Stream(stream) => {
-                    stream
-                        .drain_strict(out)
-                        .map_err(|e| ContentError::Decode(id, e))?;
-                    if spaced {
-                        out(b" ");
-                    }
-                    Ok(())
-                }
-                Object::Null(_) if !strict_parts || !spaced => Ok(()),
-                _ => Err(ContentError::Unreadable(id)),
-            };
-            if let Some(contents) = self.inner.get_raw(CONTENTS) {
-                let (id, value) = resolve(contents)?;
-                if let Object::Array(array) = value {
-                    const REPEATED_STREAM_MAX: usize = 64 << 10;
-                    const REPEATED_CACHE_BUDGET: usize = 1 << 20;
-
-                    let items: Vec<_> = array.raw_iter().collect();
-                    let keys: Vec<_> = items.iter().map(|item| self.body_key(item)).collect();
-                    let mut counts = hash::Map::<ContentKey<'a>, usize>::default();
-                    for key in keys.iter().flatten() {
-                        *counts.entry(*key).or_default() += 1;
-                    }
-                    let mut kept = hash::Map::<ContentKey<'a>, Vec<u8>>::default();
-                    let mut kept_bytes: usize = 0;
-
-                    for (item, key) in items.into_iter().zip(keys) {
-                        if let Some(cached) = key.and_then(|k| kept.get(&k)) {
-                            out(cached);
-                            out(b" ");
-                            continue;
-                        }
-                        let (id, obj) = resolve(item)?;
-                        let repeat = key.filter(|k| counts.get(k).copied().unwrap_or(0) > 1);
-                        if let (Some(k), Object::Stream(stream)) = (repeat, &obj) {
-                            let mut capture = Some(Vec::new());
-                            stream
-                                .drain_strict(&mut |chunk| {
-                                    out(chunk);
-                                    if let Some(buf) = &mut capture {
-                                        let next = buf.len().saturating_add(chunk.len());
-                                        if next <= REPEATED_STREAM_MAX
-                                            && kept_bytes.saturating_add(next)
-                                                <= REPEATED_CACHE_BUDGET
-                                        {
-                                            buf.extend_from_slice(chunk);
-                                        } else {
-                                            capture = None;
-                                        }
-                                    }
-                                })
-                                .map_err(|e| ContentError::Decode(id, e))?;
-                            out(b" ");
-                            if let Some(buf) = capture {
-                                kept_bytes += buf.len();
-                                kept.insert(k, buf);
-                            }
-                        } else {
-                            emit(id, obj, true, out)?;
-                        }
-                    }
+            let Some(contents) = self.inner.get_raw(CONTENTS) else {
+                return if self.inner.contains_key(CONTENTS) {
+                    Err(ContentError::Unreadable(self.id).into())
                 } else {
-                    emit(id, value, false, out)?;
+                    Ok(())
+                };
+            };
+            let (id, value) = resolve(contents)?;
+            let Object::Array(array) = value else {
+                return match value {
+                    Object::Stream(stream) => stream
+                        .drain_strict_with(out)
+                        .map_err(|e| e.map_source(|e| ContentError::Decode(id, e))),
+                    Object::Null(_) => Ok(()),
+                    _ => Err(ContentError::Unreadable(id).into()),
+                };
+            };
+            const REPEATED_STREAM_MAX: usize = 64 << 10;
+            const REPEATED_CACHE_BUDGET: usize = 1 << 20;
+            let items: Vec<_> = array.raw_iter().collect();
+            // Count candidate aliases without resolving later objects before the sink accepts output.
+            let location = |item: &MaybeRef<Object<'a>>| xref.entry_key(item.as_obj_ref()?.into());
+            let mut counts = hash::Map::<_, usize>::default();
+            for key in items.iter().filter_map(location) {
+                *counts.entry(key).or_default() += 1;
+            }
+            let mut kept = hash::Map::<ContentKey<'a>, Vec<u8>>::default();
+            let mut kept_bytes = 0_usize;
+            for item in items {
+                let repeat = location(&item)
+                    .filter(|k| counts[k] > 1)
+                    .and_then(|_| self.body_key(&item));
+                if let Some(cached) = repeat.and_then(|key| kept.get(&key)) {
+                    out(cached).map_err(StreamError::Sink)?;
+                } else {
+                    let (id, value) = resolve(item)?;
+                    let stream = match value {
+                        Object::Stream(stream) => stream,
+                        Object::Null(_) if !strict_parts => continue,
+                        _ => return Err(ContentError::Unreadable(id).into()),
+                    };
+                    let mut capture = repeat.map(|key| (key, Vec::new()));
+                    stream
+                        .drain_strict_with(&mut |chunk| {
+                            out(chunk)?;
+                            if let Some((_, buf)) = &mut capture {
+                                let next = buf.len().saturating_add(chunk.len());
+                                if next <= REPEATED_STREAM_MAX
+                                    && kept_bytes.saturating_add(next) <= REPEATED_CACHE_BUDGET
+                                {
+                                    buf.extend_from_slice(chunk);
+                                } else {
+                                    capture = None;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| e.map_source(|e| ContentError::Decode(id, e)))?;
+                    if let Some((key, buf)) = capture {
+                        kept_bytes += buf.len();
+                        kept.insert(key, buf);
+                    }
                 }
-            } else if self.inner.contains_key(CONTENTS) {
-                return Err(ContentError::Unreadable(self.id));
+                out(b" ").map_err(StreamError::Sink)?;
             }
             Ok(())
         });
-        match lost {
-            Some(id) => Err(ContentError::Unreadable(Some(id))),
-            None => result,
+        match (result, lost) {
+            (Err(StreamError::Sink(e)), _) => Err(StreamError::Sink(e)),
+            (_, Some(id)) => Err(ContentError::Unreadable(Some(id)).into()),
+            (result, None) => result,
         }
     }
 

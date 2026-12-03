@@ -84,6 +84,7 @@ pub(super) struct Bands {
 
     token: Arc<AtomicBool>,
     needs_rewind: bool,
+    failed: bool,
     reducible: bool,
     window: Window,
     bytes: u64,
@@ -251,6 +252,7 @@ impl Bands {
             producer_budget: producer_budget.get(),
             target,
             needs_rewind: false,
+            failed: false,
             reducible,
             decoder_scratch,
             mask,
@@ -286,11 +288,20 @@ impl Bands {
         let held = self
             .own_retained_bytes()
             .saturating_add(self.band_buffers());
+        let separate = self.layout.mask.is_some();
         if let Some(mask) = &mut self.mask {
-            mask.enable_regions(&|n| fits(held.saturating_add(n)))?;
+            mask.enable_index(separate, &|n| fits(held.saturating_add(n)))?;
         }
+        self.enable_index(separate, fits)
+    }
+
+    fn enable_index(
+        &mut self,
+        separate: bool,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<(), RequestError> {
         let held = self.open_bytes();
-        self.reader.with_dependent_mut(|_, producer| {
+        let result = self.reader.with_dependent_mut(|_, producer| {
             let Producer::Jpeg(jpeg) = producer else {
                 return Ok(());
             };
@@ -307,7 +318,15 @@ impl Bands {
             *producer = Producer::Indexed(Box::new(index));
             self.decoder_scratch = 0;
             Ok(())
-        })
+        });
+        if separate && result == Err(RequestError::Failed) {
+            self.reader
+                .with_dependent_mut(|_, p| *p = Producer::Finished);
+            self.decoder_scratch = 0;
+            self.failed = true;
+            return Ok(());
+        }
+        result
     }
 
     pub(super) fn overview_grids(&self, fits: &dyn Fn(usize) -> bool) -> [Option<(u32, u32)>; 2] {
@@ -315,11 +334,7 @@ impl Bands {
         let mut bytes = 0_usize;
         let grids = [Plane::Image, Plane::Mask].map(|plane| {
             let layout = self.layout.plane(plane)?;
-            let index = self
-                .for_plane(plane)
-                .into_iter()
-                .flatten()
-                .find(|p| p.indexed())?;
+            let index = self.usable_index(plane).ok()??;
             let pitch = if index.reducible { 1 } else { 8 };
             let grid = (layout.width.div_ceil(pitch), layout.height.div_ceil(pitch));
             bytes = bytes.saturating_add(
@@ -432,17 +447,9 @@ impl Bands {
         hint: Option<(u32, u32)>,
     ) -> bool {
         if !self.reducible {
-            let usable = |band: &Self| {
-                band.reader.with_dependent(|_, r| match r {
-                    Producer::Indexed(index) => Some(!index.is_failed()),
-                    _ => None,
-                })
-            };
-            return match (usable(self), self.mask.as_deref().and_then(usable)) {
-                (Some(false), _) | (_, Some(false)) if self.layout.mask.is_none() => false,
-                (Some(true), _) | (_, Some(true)) => true,
-                _ => false,
-            };
+            return [Plane::Image, Plane::Mask]
+                .into_iter()
+                .any(|plane| matches!(self.usable_index(plane), Ok(Some(_))));
         }
         let Some(pitch) = self.reader.with_dependent_mut(|_, r| match r {
             Producer::Indexed(reader) if !reader.is_failed() => Some(reader.set_target(hint)),
@@ -479,8 +486,22 @@ impl Bands {
             .with_dependent(|_, r| matches!(r, Producer::Indexed(_)))
     }
 
-    pub(super) fn any_indexed(&self) -> bool {
-        self.indexed() || self.mask.as_ref().is_some_and(|m| m.indexed())
+    pub(super) fn usable_index(&self, plane: Plane) -> Result<Option<&Self>, RequestError> {
+        let producers = self.for_plane(plane);
+        if producers.into_iter().flatten().any(|band| {
+            band.failed
+                || band.reader.with_dependent(
+                    |_, p| matches!(p, Producer::Indexed(index) if index.is_failed()),
+                )
+        }) {
+            return Err(RequestError::Failed);
+        }
+        Ok(producers.into_iter().flatten().find(|p| p.indexed()))
+    }
+
+    pub(super) fn has_region_state(&self) -> bool {
+        let keep = |band: &Self| band.failed || band.indexed();
+        keep(self) || self.mask.as_deref().is_some_and(keep)
     }
 
     pub(super) fn rewind_plane(&mut self, plane: Plane) {
@@ -815,19 +836,21 @@ impl Bands {
             work.rows += rows.len() as u32;
             return Ok(data);
         }
-        loop {
+        (|| loop {
             if poll() {
                 return Err(RequestError::Cancelled);
             }
-            let (ready, advanced, inflated) = self
-                .advance(rows.start, rows.end, obj)
-                .inspect_err(|_| self.needs_rewind = true)?;
+            let (ready, advanced, inflated) = self.advance(rows.start, rows.end, obj)?;
             work.rows += advanced;
             work.inflated += inflated;
             if ready {
                 return self.samples(columns, rows.start, rows.end, obj);
             }
-        }
+        })()
+        .inspect_err(|error| {
+            self.needs_rewind = *error != RequestError::Failed;
+            self.failed = *error == RequestError::Failed;
+        })
     }
 
     pub(super) fn visit_indexed(

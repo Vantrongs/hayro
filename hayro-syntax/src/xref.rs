@@ -687,6 +687,11 @@ impl XRef {
         }
     }
 
+    pub(crate) fn entry_key(&self, id: ObjectIdentifier) -> Option<impl Eq + core::hash::Hash> {
+        let Inner::Some(r) = &self.0 else { return None };
+        r.map.xref_map.get(&id).copied()
+    }
+
     /// Location a listed reference leads to.
     pub fn content_key(&self, id: ObjectIdentifier) -> Option<ContentKey<'_>> {
         let Inner::Some(r) = &self.0 else { return None };
@@ -901,7 +906,7 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.read_without_context::<i32>()?.try_into().ok()
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 enum EntryType {
     Normal(usize),
     ObjStream(u32, u32),

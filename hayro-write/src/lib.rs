@@ -17,7 +17,7 @@ use hayro_syntax::object::dict::keys::{
     BBOX, COLORSPACE, EXT_G_STATE, FONT, GROUP, MATRIX, OC, OCPROPERTIES, PATTERN, PROPERTIES,
     RESOURCES, SHADING, SUBTYPE, TYPE, XOBJECT,
 };
-use hayro_syntax::object::stream::DecodeFailure;
+use hayro_syntax::object::stream::{DecodeFailure, StreamError};
 use hayro_syntax::object::{Dict, ObjRef, Object, Stream, Written};
 use hayro_syntax::page::{ContentError, Page, PageKey, Resources, Rotation};
 
@@ -873,20 +873,20 @@ fn stream_page_body<'a>(
         |dict| ctx.read_page(|ctx| body.entries(dict, page, ctx)),
         |out| {
             let mut encoder = encoder(out);
-            let mut written = Ok(());
             let mut sink_loss = None;
-            let decoded = page.try_page_stream_to(&mut |data| {
-                if written.is_ok() {
-                    let (result, lost) = page.xref().apart(|| encoder.write_all(data));
-                    written = result;
-                    sink_loss = sink_loss.or(lost);
-                }
+            let decoded = page.try_page_stream_with(&mut |data| {
+                let (result, lost) = page.xref().apart(|| encoder.write_all(data));
+                sink_loss = sink_loss.or(lost);
+                result
             });
             page.xref().note(sink_loss);
-            written?;
-            if let Err(e) = decoded {
-                source_error = Some(e);
-                return Err(io::Error::other("unreadable page contents"));
+            match decoded {
+                Ok(()) => {}
+                Err(StreamError::Sink(e)) => return Err(e),
+                Err(StreamError::Source(e)) => {
+                    source_error = Some(e);
+                    return Err(io::Error::other("unreadable page contents"));
+                }
             }
             encoder.finish()?;
             Ok(())

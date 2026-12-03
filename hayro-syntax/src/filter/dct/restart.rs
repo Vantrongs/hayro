@@ -23,6 +23,20 @@ fn segments(data: &[u8]) -> impl Iterator<Item = (usize, u8, &[u8])> {
     })
 }
 
+pub(super) fn restart_interval(data: &[u8]) -> Option<u16> {
+    data.strip_prefix(&[0xff, 0xd8])?;
+    let mut interval = 0;
+    for (_, marker, body) in segments(data) {
+        match marker {
+            0xdd => interval = u16::from_be_bytes(body.try_into().ok()?),
+            0xda => return Some(interval),
+            0xc0 | 0xc4 | 0xdb | 0xe0..=0xef | 0xfe => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn layout(data: &[u8], params: &ImageDecodeParams) -> Option<Layout> {
     if !data.starts_with(&[255, 216]) {
         return None;

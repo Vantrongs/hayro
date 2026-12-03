@@ -643,8 +643,14 @@ fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
 }
 
 fn gray_jpeg() -> Vec<u8> {
+    gray_jpeg_with_interval(0)
+}
+
+fn gray_jpeg_with_interval(interval: u16) -> Vec<u8> {
     let mut jpeg = Vec::new();
-    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
+    encoder.set_restart_interval(interval);
+    encoder
         .encode(&[128; 64], 8, 8, jpeg_encoder::ColorType::Luma)
         .unwrap();
     jpeg
@@ -854,47 +860,129 @@ fn cold_crop_validates_entropy_and_container_extent() {
 
 #[test]
 fn jpeg_trailer_failure_keeps_the_other_indexed_plane_usable() {
-    let good = gray_jpeg();
-    let mut bad = good.clone();
-    bad.push(b'X');
-    for failed in [Plane::Image, Plane::Mask] {
-        let (image, mask, healthy) = if failed == Plane::Image {
-            (&bad, &good, Plane::Mask)
-        } else {
-            (&good, &bad, Plane::Image)
+    for interval in [0, 1] {
+        let good = gray_jpeg_with_interval(interval);
+        let mut bad = good.clone();
+        bad.push(b'X');
+        for failed in [Plane::Image, Plane::Mask] {
+            let (image, mask, healthy) = if failed == Plane::Image {
+                (&bad, &good, Plane::Mask)
+            } else {
+                (&good, &bad, Plane::Image)
+            };
+            let dict = format!("{GRAY_JPEG_DICT} /SMask 6 0 R");
+            if interval != 0 {
+                let folded = image_asset(&dict, image, Some((GRAY_JPEG_DICT, mask)));
+                assert!(matches!(
+                    folded.open_for_regions(None, |_| true),
+                    Err(hayro_interpret::RequestError::Failed)
+                ));
+            }
+            let asset = image_asset(
+                &dict,
+                image,
+                Some((&format!("{GRAY_JPEG_DICT} /Interpolate true"), mask)),
+            );
+            let mut source = asset.open_for_regions(None, |_| true).unwrap();
+            let req = ImageRequest {
+                plane: failed,
+                ..jpeg_request((8, 8), [2, 3, 4, 5])
+            };
+            assert_eq!(
+                source.overview_grid(failed),
+                (interval == 0).then_some((1, 1))
+            );
+            assert!(matches!(
+                source.request_with_overview(&req),
+                Err(hayro_interpret::RequestError::Failed)
+            ));
+            assert_eq!(source.overview_grid(failed), None);
+            assert!(source.retarget_jpeg(None));
+            let retry = ImageRequest {
+                plane: healthy,
+                ..req
+            };
+            assert!(matches!(
+                source.request_with_overview(&ImageRequest {
+                    cancel: Some(&|| true),
+                    ..retry
+                }),
+                Err(hayro_interpret::RequestError::Cancelled)
+            ));
+            assert_eq!(source.overview_grid(healthy), Some((1, 1)));
+            let (part, overview) = source.request_with_overview(&retry).unwrap();
+            assert_eq!(part.data, [128; 4]);
+            assert_eq!(overview.unwrap().data, [128]);
+        }
+    }
+}
+
+#[test]
+fn folded_forward_failure_stops_both_producers_and_cancellation_can_retry() {
+    let jpeg = gray_jpeg();
+    let forward = "/Width 8 /Height 8 /BPC 8 /Filter /ASCIIHexDecode";
+    let req = jpeg_request((8, 8), [0, 0, 1, 1]);
+    for jpeg_color in [true, false] {
+        let open = |samples: &[u8]| {
+            let jpeg = (GRAY_JPEG_DICT, jpeg.as_slice());
+            let forward = (forward, samples);
+            let (color, mask) = if jpeg_color {
+                (jpeg, forward)
+            } else {
+                (forward, jpeg)
+            };
+            image_asset(&format!("{} /SMask 6 0 R", color.0), color.1, Some(mask))
+                .open_for_regions(None, |_| true)
+                .unwrap()
         };
-        let asset = image_asset(
-            &format!("{GRAY_JPEG_DICT} /SMask 6 0 R"),
-            image,
-            Some((&format!("{GRAY_JPEG_DICT} /Interpolate true"), mask)),
-        );
-        let mut source = asset.open_for_regions(None, |_| true).unwrap();
-        let req = ImageRequest {
-            plane: failed,
-            ..jpeg_request((8, 8), [2, 3, 4, 5])
+        let mut source = open(b"G");
+        let polls = std::cell::Cell::new(0);
+        let count = || {
+            polls.set(polls.get() + 1);
+            false
         };
-        assert_eq!(source.overview_grid(failed), Some((1, 1)));
+        assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
         assert!(matches!(
-            source.request_with_overview(&req),
+            source.request(&ImageRequest {
+                cancel: Some(&count),
+                ..req
+            }),
             Err(hayro_interpret::RequestError::Failed)
         ));
-        assert_eq!(source.overview_grid(failed), None);
-        assert!(source.retarget_jpeg(None));
-        let retry = ImageRequest {
-            plane: healthy,
-            ..req
+        assert_eq!(source.overview_grid(Plane::Image), None);
+        assert!(!source.retarget_jpeg(None));
+        let before_retry = polls.get();
+        let (retry, used) = allocations::measure(|| {
+            source.request(&ImageRequest {
+                cancel: Some(&count),
+                ..req
+            })
+        });
+        assert!(matches!(retry, Err(hayro_interpret::RequestError::Failed)));
+        assert_eq!((polls.get() - before_retry, used.count), (0, 0));
+
+        let mut source = open(&b"80".repeat(64));
+        let token = source.cancel_token().unwrap();
+        let companion_poll = polls.replace(0);
+        let cancel = || {
+            count();
+            token.store(
+                polls.get() == companion_poll,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            false
         };
         assert!(matches!(
-            source.request_with_overview(&ImageRequest {
-                cancel: Some(&|| true),
-                ..retry
+            source.request(&ImageRequest {
+                cancel: Some(&cancel),
+                ..req
             }),
             Err(hayro_interpret::RequestError::Cancelled)
         ));
-        assert_eq!(source.overview_grid(healthy), Some((1, 1)));
-        let (part, overview) = source.request_with_overview(&retry).unwrap();
-        assert_eq!(part.data, [128; 4]);
-        assert_eq!(overview.unwrap().data, [128]);
+        token.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
+        assert!(source.retarget_jpeg(None));
+        assert_eq!(source.request(&req).unwrap().data, [64, 128]);
     }
 }
 
@@ -976,6 +1064,11 @@ fn finishing_a_sparse_index_skips_metadata_and_budgets_coding_tables() {
     let original = finish(&jpeg);
     add_trailing_exif(&mut jpeg);
     assert_eq!(finish(&jpeg), original);
+    add_trailing_dht(&mut jpeg);
+    finish(&jpeg);
+}
+
+fn add_trailing_dht(jpeg: &mut Vec<u8>) {
     let dht = jpeg.windows(2).position(|m| m == [0xff, 0xc4]).unwrap();
     let len = usize::from(u16::from_be_bytes([jpeg[dht + 2], jpeg[dht + 3]]));
     let table = jpeg[dht + 4..dht + 2 + len].to_vec();
@@ -984,7 +1077,49 @@ fn finishing_a_sparse_index_skips_metadata_and_budgets_coding_tables() {
     segment.extend_from_slice(&((data.len() + 2) as u16).to_be_bytes());
     segment.extend_from_slice(&data);
     jpeg.splice(jpeg.len() - 2..jpeg.len() - 2, segment);
-    finish(&jpeg);
+}
+
+#[test]
+fn restart_index_admits_trailing_tables_before_open() {
+    let mut jpeg = gray_jpeg_with_interval(1);
+    add_trailing_dht(&mut jpeg);
+    let dri = asset(GRAY_JPEG_DICT, &jpeg);
+    let admitted = std::cell::Cell::new(0);
+    let (source, used) = allocations::measure(|| {
+        dri.open_for_regions(None, |bytes| {
+            admitted.set(admitted.get().max(bytes));
+            true
+        })
+        .unwrap()
+    });
+    assert!(source.is_region_indexed(Plane::Image));
+    let budget = admitted.get();
+    assert!(used.peak <= budget, "{used:?} > {budget}");
+    let (denied, used) = allocations::measure(|| dri.open_for_regions(None, |n| n < budget));
+    assert!(matches!(denied, Err(hayro_interpret::RequestError::Budget)));
+    assert!(used.largest < 65_000, "{used:?}");
+
+    let sos = jpeg.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+    jpeg.splice(sos..sos, [0xff, 0xdd, 0, 4, 0, 0]);
+    let sparse = asset(GRAY_JPEG_DICT, &jpeg);
+    assert!(
+        sparse
+            .open_for_regions(None, |n| n < budget)
+            .unwrap()
+            .is_region_indexed(Plane::Image)
+    );
+    jpeg.insert(2, 0xff);
+    let unknown = asset(GRAY_JPEG_DICT, &jpeg);
+    assert!(matches!(
+        unknown.open_for_regions(None, |n| n < budget),
+        Err(hayro_interpret::RequestError::Budget)
+    ));
+    assert!(
+        unknown
+            .open_for_regions(None, |_| true)
+            .unwrap()
+            .is_region_indexed(Plane::Image)
+    );
 }
 
 #[test]

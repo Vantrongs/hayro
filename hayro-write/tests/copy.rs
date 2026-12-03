@@ -1408,38 +1408,64 @@ fn streaming_preserves_encrypted_appearances_shared_fonts_and_optional_content()
 
 #[test]
 fn streaming_body_io_errors_reach_the_caller_and_prevent_finalization() {
-    struct RejectBody(bool);
-    impl std::io::Write for RejectBody {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+    use hayro_syntax::work::TOLD;
+    use std::{cell::Cell, io};
+
+    struct RejectBody<'a>(bool, &'a Cell<usize>);
+    impl io::Write for RejectBody<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             if self.0 {
-                return Err(std::io::Error::other("body rejected"));
+                self.1.set(TOLD.get());
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "body rejected"));
             }
             self.0 = data.ends_with(b"\nstream\n");
             Ok(data.len())
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let source = shared_stamp("");
+    let body: Vec<_> = (0..32_768_u32)
+        .flat_map(|i| md5::compute(i.to_le_bytes()).0)
+        .collect();
+    let source = Pdf::new(fixtures::one_page(
+        32,
+        "/Contents [4 0 R 5 0 R]",
+        vec![
+            fixtures::stream("/Filter /FlateDecode", &fixtures::stored_zlib(&body, 8192)),
+            b"<< /Broken >".to_vec(),
+            fixtures::stream("/BBox [0 0 32 32]", b"q Q"),
+        ],
+    ))
+    .unwrap();
     for query in [
-        ExtractionQuery::new_form(ObjRef::new(7, 0), 0, AT),
+        ExtractionQuery::new_form(ObjRef::new(6, 0), 0, AT),
         ExtractionQuery::new_page(0),
         ExtractionQuery::new_xobject(0),
     ] {
-        let mut output = pdf_writer::StreamingPdf::new(RejectBody(false), 1, 7).unwrap();
+        let rejected_at = Cell::new(usize::MAX);
+        let mut output =
+            pdf_writer::StreamingPdf::new(RejectBody(false, &rejected_at), 1, 7).unwrap();
         let mut next = Ref::new(1);
-        let failed = hayro_write::extract_streaming(
-            &source,
-            Box::new(|| next.bump()),
-            ChunkSettings::default(),
-            &[query],
-            &mut output,
-        );
-        assert!(
-            matches!(failed,Err(hayro_write::ExtractToError::Sink(e)) if e.to_string()=="body rejected")
-        );
+        TOLD.set(0);
+        let (failed, lost) = source.xref().watch(|| {
+            hayro_write::extract_streaming(
+                &source,
+                Box::new(|| next.bump()),
+                ChunkSettings::default(),
+                &[query],
+                &mut output,
+            )
+        });
+        let Err(hayro_write::ExtractToError::Sink(error)) = failed else {
+            panic!("{failed:?}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "body rejected");
+        assert_eq!(lost, None);
+        assert!(rejected_at.get() < body.len());
+        assert_eq!(TOLD.get(), rejected_at.get());
         assert!(output.finish(next.bump(), next.bump()).is_err());
     }
 }

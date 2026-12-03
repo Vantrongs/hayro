@@ -835,17 +835,29 @@ impl<'a> Stream<'a> {
 
     /// Streams decoded data, returning the first decoding error.
     pub fn drain_strict(&self, out: &mut dyn FnMut(&[u8])) -> Result<(), DecodeFailure> {
+        self.drain_strict_with(&mut |bytes| {
+            out(bytes);
+            Ok(())
+        })
+        .map_err(StreamError::into_source)
+    }
+
+    /// Streams decoded data until decoding or writing a chunk fails.
+    pub fn drain_strict_with<E>(
+        &self,
+        out: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), StreamError<DecodeFailure, E>> {
         let filters = self.data_filters();
         let source = self.decrypted_reader()?;
+        let mut write = |bytes: &[u8]| out(bytes).map_err(StreamError::Sink);
         if filters.filters.is_empty()
             && let Some(data) = source.plain_data()
         {
-            out(data);
-            return Ok(());
+            return write(data);
         }
 
         if self.dict.xref().evidence().is_some() {
-            return self.forward(&filters, None, true)?.drain_strict(out);
+            return self.forward(&filters, None, true)?.drain_strict_with(write);
         }
         let mut reader = DecodedReader::new(source, None, true);
         let mut modes = Vec::new();
@@ -857,7 +869,7 @@ impl<'a> Stream<'a> {
                     reader
                         .add(filter, params, Some(mode), filters.fax_height)
                         .ok_or(DecodeFailure::StreamDecode)?;
-                    let result = reader.drain_strict(|_| {});
+                    let result = reader.finish();
                     let retry = reader.retry();
                     reader = DecodedReader::new(self.decrypted_reader()?, None, true);
                     for ((&prior, params), &mode) in
@@ -872,7 +884,7 @@ impl<'a> Stream<'a> {
                         Err(DecodeFailure::StreamDecode) => {
                             mode = retry.ok_or(DecodeFailure::StreamDecode)?;
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(error.into()),
                     }
                 }
             }
@@ -881,7 +893,7 @@ impl<'a> Stream<'a> {
                 .add(filter, params, Some(mode), filters.fax_height)
                 .ok_or(DecodeFailure::StreamDecode)?;
         }
-        reader.drain_strict(out)
+        reader.drain_strict_with(write)
     }
 
     fn collect_filters(
@@ -930,7 +942,7 @@ impl<'a> Stream<'a> {
                     if !fits(held.saturating_add(probe.working_bytes())) {
                         return Err(DecodeFailure::Budget);
                     }
-                    match probe.drain_strict(|_| {}) {
+                    match probe.finish() {
                         Ok(()) => break,
                         Err(DecodeFailure::StreamDecode) => {
                             mode = probe.retry().ok_or(DecodeFailure::StreamDecode)?;
@@ -1410,6 +1422,37 @@ pub enum DecodeFailure {
     Decryption,
     /// An unknown failure occurred.
     Unknown,
+}
+
+/// An error reading streamed data or delivering it to the caller.
+#[derive(Debug)]
+pub enum StreamError<S, E> {
+    /// Reading the source failed.
+    Source(S),
+    /// The consumer rejected a chunk.
+    Sink(E),
+}
+
+impl<S, E> From<S> for StreamError<S, E> {
+    fn from(error: S) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl<S, E> StreamError<S, E> {
+    pub(crate) fn map_source<T>(self, f: impl FnOnce(S) -> T) -> StreamError<T, E> {
+        match self {
+            Self::Source(e) => StreamError::Source(f(e)),
+            Self::Sink(e) => StreamError::Sink(e),
+        }
+    }
+}
+
+impl<S> StreamError<S, core::convert::Infallible> {
+    pub(crate) fn into_source(self) -> S {
+        let Self::Source(e) = self;
+        e
+    }
 }
 
 impl DecodeFailure {

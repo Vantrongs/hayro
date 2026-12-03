@@ -286,21 +286,22 @@ impl<'a> JpegRows<'a> {
         })
     }
 
-    fn pdf_extent(&mut self) -> Result<usize, DecodeFailure> {
-        if let Some(extent) = self.extent {
-            return Ok(extent);
-        }
+    fn index_header(&mut self) -> Result<(usize, Option<u16>), DecodeFailure> {
+        let mut interval = None;
         let reader = self.decoder.inner_reader();
         let invalid = |_| DecodeFailure::ImageDecode;
         let position = reader.position().map_err(invalid)?;
         reader.set_position(0).map_err(invalid)?;
         let extent = reader
-            .consume_buffered(|data| pdf_jpeg_bytes(data).len())
+            .consume_buffered(|data| {
+                interval = restart::restart_interval(data);
+                self.extent.unwrap_or_else(|| pdf_jpeg_bytes(data).len())
+            })
             .map_err(invalid)?
             .ok_or(DecodeFailure::ImageDecode)?;
         reader.seek(ZSeekFrom::Start(position)).map_err(invalid)?;
         self.extent = Some(extent);
-        Ok(extent)
+        Ok((extent, interval))
     }
 
     fn start(mut self, fits: &dyn Fn(usize) -> bool) -> Result<Self, DecodeFailure> {
@@ -322,7 +323,10 @@ impl<'a> JpegRows<'a> {
 
     /// Opens a baseline JPEG index that validates entropy as its regions are visited.
     pub fn into_lazy_regions(mut self) -> Result<Option<LazyJpegRegions<'a>>, DecodeFailure> {
-        let extent = self.pdf_extent()?;
+        let extent = match self.extent {
+            Some(extent) => extent,
+            None => self.index_header()?.0,
+        };
         let scale = self
             .decoder
             .options()
@@ -348,7 +352,7 @@ impl<'a> JpegRows<'a> {
         if !self.decoder.can_index().map_err(decode_failure)? {
             return Ok(None);
         }
-        let extent = self.pdf_extent()?;
+        let (extent, interval) = self.index_header()?;
         let (w, h) = self.coded_dimensions();
         let columns = (w as usize).div_ceil(8);
         let rows = (h as usize).div_ceil(8);
@@ -358,13 +362,16 @@ impl<'a> JpegRows<'a> {
             .next_power_of_two()
             .max(4);
         let sparse = sparse_index_bytes(columns, rows);
-        Ok(Some(sparse.max(restarts.saturating_mul(
-            if extent > u32::MAX as usize {
-                size_of::<usize>()
-            } else {
-                4
-            },
-        ))))
+        let offsets = restarts.saturating_mul(if extent > u32::MAX as usize {
+            size_of::<usize>()
+        } else {
+            4
+        });
+        Ok(Some(match interval {
+            Some(0) => sparse,
+            Some(_) => offsets.saturating_add(TABLE_WORKSPACE),
+            None => sparse.max(offsets).saturating_add(TABLE_WORKSPACE),
+        }))
     }
 
     /// Bytes reserved for the decoder workspace and owned compressed input.

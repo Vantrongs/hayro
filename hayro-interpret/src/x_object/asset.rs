@@ -627,6 +627,10 @@ impl ImageSource {
         {
             return Err(RequestError::Invalid);
         }
+        let indexed = match &self.bands {
+            Some(bands) => bands.usable_index(request.plane)?.is_some(),
+            None => false,
+        };
         let poll = request.cancel.unwrap_or(&|| false);
         if poll() {
             return Err(RequestError::Cancelled);
@@ -653,7 +657,7 @@ impl ImageSource {
         let mut work = Work::default();
         if let Some(decoded) = &self.decoded {
             work.rows = decoded.run(request.plane, &mut area, request.cancel)?;
-        } else if self.is_region_indexed(request.plane) {
+        } else if indexed {
             let (cols, rows) = if extra.is_some() {
                 (0..plane.width, 0..plane.height)
             } else {
@@ -716,7 +720,7 @@ impl ImageSource {
                 let band = match bands.read_band(request.plane, &columns, y..end, obj) {
                     Ok(result) => result,
                     Err(error) => {
-                        if bands.any_indexed() {
+                        if bands.has_region_state() {
                             bands.rewind_plane(request.plane);
                             return Err(error);
                         }
