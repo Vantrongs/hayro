@@ -555,24 +555,21 @@ impl Bands {
                     self.scratch
                         .reserve_exact(read_size.saturating_sub(self.scratch.len()));
                     self.scratch.resize(read_size, 0);
-                    jpeg.read(&mut self.scratch).map(|n| n * self.stride)
+                    jpeg.try_read(&mut self.scratch).map(|n| n * self.stride)
                 }
                 Producer::Filter(filter) => {
                     self.scratch.resize(read_size.min(BAND_BYTES), 0);
                     let before = filter.inflated_bytes();
-                    let result = filter.read(&mut self.scratch).ok();
+                    let result = filter.read(&mut self.scratch);
                     inflated = filter.inflated_bytes() - before;
                     result
                 }
                 _ => unreachable!(),
             });
-            let Some(n) = result else {
-                if self.token.load(Ordering::Relaxed) {
-                    return Err(RequestError::Cancelled);
-                }
-
-                return Err(RequestError::Failed);
-            };
+            let n = result.map_err(|error| match error {
+                DecodeFailure::Cancelled => RequestError::Cancelled,
+                _ => RequestError::Failed,
+            })?;
             if n == 0 {
                 self.eof = true;
             } else {
@@ -1157,6 +1154,46 @@ mod tests {
             assert!(!source.has_pending_overview(Plane::Image));
             assert!(!source.has_pending_overview(Plane::Mask));
         }
+    }
+
+    #[test]
+    fn folded_forward_decode_reports_cancellation_with_a_clear_request_token() {
+        use std::sync::atomic::Ordering;
+        let doc = pdf(&[
+            (
+                "/Width 24 /Height 16 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 4 0 R",
+                include_bytes!("../../../tests/fixtures/baseline-24x16.jpg"),
+            ),
+            (
+                "/Width 24 /Height 16 /BPC 8 /Filter /ASCIIHexDecode",
+                &b"80".repeat(24 * 16),
+            ),
+        ]);
+        let asset = image(&doc).asset(None);
+        let req = ImageRequest {
+            plane: Plane::Image,
+            grid: (24, 16),
+            window: [0, 0, 24, 16],
+            cancel: None,
+        };
+        let expected = asset.open(None).unwrap().request(&req).unwrap().data;
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        let mask = source.bands.as_mut().unwrap().mask.as_deref_mut().unwrap();
+        let producer_token = Arc::new(AtomicBool::new(false));
+        // Separate flags reproduce the values observed on either side of a concurrent reset.
+        mask.reader = Bands::producer(
+            asset.0.samples.mask.as_deref().unwrap(),
+            &producer_token,
+            None,
+            &|_| true,
+        )
+        .unwrap()
+        .0;
+        producer_token.store(true, Ordering::Relaxed);
+        let result = source.request(&req);
+        producer_token.store(false, Ordering::Relaxed);
+        assert_eq!(result.err(), Some(RequestError::Cancelled));
+        assert_eq!(source.request(&req).unwrap().data, expected);
     }
 
     #[test]

@@ -356,8 +356,8 @@ impl<'a> JpegRows<'a> {
         let (w, h) = self.coded_dimensions();
         let columns = (w as usize).div_ceil(8);
         let rows = (h as usize).div_ceil(8);
-        // A restart needs a marker and entropy, and can occur at most once per MCU.
-        let restarts = (extent / 3 + 1)
+        // Each restart marker occupies two bytes and can occur at most once per MCU.
+        let restarts = (extent / 2 + 1)
             .min(columns * rows)
             .next_power_of_two()
             .max(4);
@@ -425,7 +425,8 @@ impl<'a> JpegRows<'a> {
         self.try_read(output).ok()
     }
 
-    fn try_read(&mut self, output: &mut [u8]) -> Result<usize, DecodeFailure> {
+    /// Reads complete rows, returning their count or zero at EOF.
+    pub fn try_read(&mut self, output: &mut [u8]) -> Result<usize, DecodeFailure> {
         if output.len() < self.stride {
             return Err(DecodeFailure::ImageDecode);
         }

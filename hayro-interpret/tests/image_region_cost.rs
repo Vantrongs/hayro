@@ -667,6 +667,45 @@ fn separate_gray_jpegs(jpeg: &[u8]) -> hayro_interpret::ImageAsset {
 }
 
 #[test]
+fn jpeg_index_scratch_accounts_for_two_byte_restart_markers() {
+    use hayro_syntax::object::{
+        Dict,
+        stream::{ImageDecodeParams, JpegRows},
+    };
+
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
+    encoder.set_restart_interval(1024);
+    encoder
+        .encode(
+            &vec![128; 512 * 256],
+            512,
+            256,
+            jpeg_encoder::ColorType::Luma,
+        )
+        .unwrap();
+    let params = ImageDecodeParams {
+        width: 512,
+        height: 256,
+        ..Default::default()
+    };
+    let scratch = |extent: usize| {
+        let mut padded = jpeg.clone();
+        let eoi = padded.len() - 2;
+        padded.splice(eoi..eoi, std::iter::repeat_n(0xff, extent - padded.len()));
+        JpegRows::new(padded.into(), &Dict::default(), &params, None)
+            .unwrap()
+            .index_scratch()
+            .unwrap()
+            .unwrap()
+    };
+    let below = scratch(2047);
+    let at = scratch(2048);
+    assert_eq!(at, below + 1024 * size_of::<u32>());
+    assert_eq!(scratch(4096), at);
+}
+
+#[test]
 fn jpeg_overview_cap_includes_exactly_32_mib() {
     const CAP: usize = 32 << 20;
     let mut jpeg = gray_jpeg();
@@ -918,24 +957,79 @@ fn jpeg_trailer_failure_keeps_the_other_indexed_plane_usable() {
 }
 
 #[test]
-fn folded_forward_failure_stops_both_producers_and_cancellation_can_retry() {
+fn cancellation_on_the_final_jpeg_stripe_preserves_only_the_healthy_overview() {
+    let good = gray_jpeg();
+    let mut bad = good.clone();
+    bad.push(b'X');
+    let asset = image_asset(
+        &format!("{GRAY_JPEG_DICT} /SMask 6 0 R"),
+        &bad,
+        Some((&format!("{GRAY_JPEG_DICT} /Interpolate true"), &good)),
+    );
+    let req = jpeg_request((8, 8), [2, 3, 4, 5]);
+    let polls = std::cell::Cell::new(0);
+    let cancel_at = |n| {
+        polls.set(polls.get() + 1);
+        polls.get() == n
+    };
+    let mut reference = asset.open_for_regions(None, |_| true).unwrap();
+    assert!(matches!(
+        reference.request_with_overview(&ImageRequest {
+            cancel: Some(&|| cancel_at(usize::MAX)),
+            ..req
+        }),
+        Err(hayro_interpret::RequestError::Failed)
+    ));
+    let final_stripe = polls.replace(0);
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
+    assert!(matches!(
+        source.request_with_overview(&ImageRequest {
+            cancel: Some(&|| cancel_at(final_stripe)),
+            ..req
+        }),
+        Err(hayro_interpret::RequestError::Cancelled)
+    ));
+    assert_eq!(source.overview_grid(Plane::Image), None);
+    assert_eq!(
+        source
+            .request_with_overview_scratch(Plane::Image, req.grid)
+            .unwrap()(req.window),
+        source.request_scratch(Plane::Image, req.grid).unwrap()(req.window)
+    );
+    assert_eq!(source.overview_grid(Plane::Mask), Some((1, 1)));
+    let (part, overview) = source
+        .request_with_overview(&ImageRequest {
+            plane: Plane::Mask,
+            ..req
+        })
+        .unwrap();
+    assert_eq!(part.data, [128; 4]);
+    assert_eq!(overview.unwrap().data, [128]);
+}
+
+fn folded_forward_asset(
+    jpeg: &[u8],
+    samples: &[u8],
+    jpeg_color: bool,
+) -> hayro_interpret::ImageAsset {
+    let jpeg = (GRAY_JPEG_DICT, jpeg);
+    let forward = ("/Width 8 /Height 8 /BPC 8 /Filter /ASCIIHexDecode", samples);
+    let (color, mask) = if jpeg_color {
+        (jpeg, forward)
+    } else {
+        (forward, jpeg)
+    };
+    image_asset(&format!("{} /SMask 6 0 R", color.0), color.1, Some(mask))
+}
+
+#[test]
+fn folded_forward_failure_stops_both_producers() {
     let jpeg = gray_jpeg();
-    let forward = "/Width 8 /Height 8 /BPC 8 /Filter /ASCIIHexDecode";
     let req = jpeg_request((8, 8), [0, 0, 1, 1]);
     for jpeg_color in [true, false] {
-        let open = |samples: &[u8]| {
-            let jpeg = (GRAY_JPEG_DICT, jpeg.as_slice());
-            let forward = (forward, samples);
-            let (color, mask) = if jpeg_color {
-                (jpeg, forward)
-            } else {
-                (forward, jpeg)
-            };
-            image_asset(&format!("{} /SMask 6 0 R", color.0), color.1, Some(mask))
-                .open_for_regions(None, |_| true)
-                .unwrap()
-        };
-        let mut source = open(b"G");
+        let asset = folded_forward_asset(&jpeg, b"G", jpeg_color);
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
         let polls = std::cell::Cell::new(0);
         let count = || {
             polls.set(polls.get() + 1);
@@ -960,29 +1054,53 @@ fn folded_forward_failure_stops_both_producers_and_cancellation_can_retry() {
         });
         assert!(matches!(retry, Err(hayro_interpret::RequestError::Failed)));
         assert_eq!((polls.get() - before_retry, used.count), (0, 0));
+    }
+}
 
-        let mut source = open(&b"80".repeat(64));
-        let token = source.cancel_token().unwrap();
-        let companion_poll = polls.replace(0);
-        let cancel = || {
-            count();
-            token.store(
-                polls.get() == companion_poll,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            false
+#[test]
+fn folded_forward_cancellation_survives_a_token_reset_and_can_retry() {
+    use std::sync::atomic::Ordering;
+
+    let jpeg = gray_jpeg();
+    let req = jpeg_request((8, 8), [0, 0, 1, 1]);
+    for jpeg_color in [true, false] {
+        let asset = folded_forward_asset(&jpeg, &b"80".repeat(64), jpeg_color);
+        let open = || asset.open_for_regions(None, |_| true).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let next_poll = || {
+            polls.set(polls.get() + 1);
+            polls.get()
         };
-        assert!(matches!(
-            source.request(&ImageRequest {
-                cancel: Some(&cancel),
+        let expected = open()
+            .request(&ImageRequest {
+                cancel: Some(&|| {
+                    next_poll();
+                    false
+                }),
                 ..req
-            }),
-            Err(hayro_interpret::RequestError::Cancelled)
-        ));
-        token.store(false, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
-        assert!(source.retarget_jpeg(None));
-        assert_eq!(source.request(&req).unwrap().data, [64, 128]);
+            })
+            .unwrap()
+            .data;
+        assert_eq!(expected, [64, 128]);
+        for stop in 1..=polls.get() {
+            polls.set(0);
+            let mut source = open();
+            let token = source.cancel_token().unwrap();
+            let result = source.request(&ImageRequest {
+                cancel: Some(&|| {
+                    if next_poll() == stop {
+                        token.store(true, Ordering::Relaxed);
+                    }
+                    false
+                }),
+                ..req
+            });
+            assert!(token.swap(false, Ordering::Relaxed));
+            assert_eq!(result.err(), Some(hayro_interpret::RequestError::Cancelled));
+            assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
+            assert!(source.retarget_jpeg(None));
+            assert_eq!(source.request(&req).unwrap().data, expected);
+        }
     }
 }
 

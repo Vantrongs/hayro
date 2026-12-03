@@ -473,7 +473,11 @@ impl ImageSource {
 
     /// The cacheable grid available alongside the next indexed request for this plane.
     pub fn overview_grid(&self, plane: Plane) -> Option<(u32, u32)> {
-        self.overview[plane as usize]
+        self.overview[plane as usize].filter(|_| {
+            self.bands
+                .as_ref()
+                .is_none_or(|bands| bands.usable_index(plane).is_ok())
+        })
     }
 
     /// Bytes retained in decoder checkpoints.
