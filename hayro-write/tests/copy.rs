@@ -1493,6 +1493,29 @@ fn required_stream_failure_after_a_page_chunk_prevents_finalization() {
     assert!(!bytes.windows(4).any(|s| s == b"xref"));
 }
 
+#[derive(Default)]
+struct BodyWriter {
+    bytes: Vec<u8>,
+    body_attempts: usize,
+    interrupt: bool,
+}
+
+impl std::io::Write for BodyWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.ends_with(b"\nstream\n") {
+            self.body_attempts += 1;
+            if std::mem::take(&mut self.interrupt) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+        }
+        self.bytes.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn streamed_page_content_errors_keep_the_source_cause() {
     let source = graph(5, |_| fixtures::stream("/F (external)", b"x"));
@@ -1501,7 +1524,8 @@ fn streamed_page_content_errors_keep_the_source_cause() {
         ExtractionQuery::new_xobject(0),
     ] {
         let mut next = Ref::new(1);
-        let mut output = pdf_writer::StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+        let mut sink = BodyWriter::default();
+        let mut output = pdf_writer::StreamingPdf::new(&mut sink, 1, 7).unwrap();
         let failed = hayro_write::extract_streaming(
             &source,
             Box::new(|| next.bump()),
@@ -1513,7 +1537,48 @@ fn streamed_page_content_errors_keep_the_source_cause() {
             matches!(failed, Err(hayro_write::ExtractToError::Source(ExtractionError::Content(0, ContentError::Decode(Some(id), _)))) if id.obj_number == 5)
         );
         assert!(output.finish(next.bump(), next.bump()).is_err());
+        assert_eq!(sink.body_attempts, 0);
+        assert!(sink.bytes.ends_with(b"\nstream\n"));
     }
+}
+
+#[test]
+fn streamed_page_retries_an_interrupted_compressor_finish() {
+    let source = Pdf::new(fixtures::one_page(
+        32,
+        "/Contents 4 0 R",
+        vec![fixtures::stream("", b"q Q")],
+    ))
+    .unwrap();
+    let mut next = Ref::new(1);
+    let catalog = next.bump();
+    let mut output = pdf_writer::StreamingPdf::new(
+        BodyWriter {
+            interrupt: true,
+            ..Default::default()
+        },
+        1,
+        7,
+    )
+    .unwrap();
+    let result = hayro_write::extract_streaming(
+        &source,
+        Box::new(|| next.bump()),
+        ChunkSettings::default(),
+        &[ExtractionQuery::new_page(0)],
+        &mut output,
+    )
+    .unwrap();
+    let mut top = pdf_writer::Chunk::new();
+    top.pages(result.page_tree_parent_ref)
+        .kids([result.root_refs[0].unwrap()])
+        .count(1);
+    result.write_catalog(&mut top.indirect(catalog).start());
+    output.write_chunk(&top).unwrap();
+    let sink = output.finish(catalog, next.bump()).unwrap();
+    assert_eq!(sink.body_attempts, 2);
+    let copy = Pdf::new(sink.bytes).unwrap();
+    assert_eq!(copy.pages()[0].try_page_stream().unwrap(), b"q Q");
 }
 
 #[test]

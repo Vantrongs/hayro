@@ -550,7 +550,7 @@ impl Bands {
         let mut advanced = 0;
         let mut inflated = 0;
         if !direct && self.bytes < end_bytes && !self.eof {
-            let result = self.reader.with_dependent_mut(|_, r| match r {
+            let n = self.reader.with_dependent_mut(|_, r| match r {
                 Producer::Jpeg(jpeg) => {
                     self.scratch
                         .reserve_exact(read_size.saturating_sub(self.scratch.len()));
@@ -565,10 +565,6 @@ impl Bands {
                     result
                 }
                 _ => unreachable!(),
-            });
-            let n = result.map_err(|error| match error {
-                DecodeFailure::Cancelled => RequestError::Cancelled,
-                _ => RequestError::Failed,
             })?;
             if n == 0 {
                 self.eof = true;

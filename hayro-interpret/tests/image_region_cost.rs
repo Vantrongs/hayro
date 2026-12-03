@@ -143,9 +143,13 @@ fn from_objects(objects: Vec<Vec<u8>>) -> hayro_interpret::ImageAsset {
         objects,
     ))
     .unwrap();
+    from_pdf(&pdf)
+}
+
+fn from_pdf(pdf: &Pdf) -> hayro_interpret::ImageAsset {
     let mut asset = None;
     common::interpret_first_page(
-        &pdf,
+        pdf,
         InterpreterSettings::default(),
         &mut Record(|image: Image<'_, '_>| {
             if let Image::Raster(r) = image {
@@ -678,15 +682,16 @@ fn jpeg_index_scratch_accounts_for_two_byte_restart_markers() {
     encoder.set_restart_interval(1024);
     encoder
         .encode(
-            &vec![128; 512 * 256],
-            512,
-            256,
+            &vec![128; 520 * 136],
+            520,
+            136,
             jpeg_encoder::ColorType::Luma,
         )
         .unwrap();
+    jpeg.insert(2, 0xff);
     let params = ImageDecodeParams {
-        width: 512,
-        height: 256,
+        width: 520,
+        height: 136,
         ..Default::default()
     };
     let scratch = |extent: usize| {
@@ -701,8 +706,32 @@ fn jpeg_index_scratch_accounts_for_two_byte_restart_markers() {
     };
     let below = scratch(2047);
     let at = scratch(2048);
-    assert_eq!(at, below + 1024 * size_of::<u32>());
+    assert!(at > below);
     assert_eq!(scratch(4096), at);
+}
+
+#[test]
+fn large_restart_interval_fits_a_small_index_budget() {
+    let grid = (256, 2048);
+    let jpeg = encoded_baseline(256, 2048, 1024, jpeg_encoder::SamplingFactor::R_4_4_4);
+    let asset = asset(
+        "/Width 256 /Height 2048 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        &jpeg,
+    );
+    let limit = 416 << 10;
+    let (indexed, opened) =
+        allocations::measure(|| asset.open_for_regions(None, |bytes| bytes <= limit));
+    let mut indexed = indexed.unwrap();
+    assert!(opened.peak <= limit, "{opened:?}");
+    assert!(indexed.is_region_indexed(Plane::Image));
+    let mut sequential = asset.open(None).unwrap();
+    for window in [[8, 250, 18, 265], [211, 2040, 256, 2048]] {
+        let req = jpeg_request(grid, window);
+        assert_eq!(
+            indexed.request(&req).unwrap().data,
+            sequential.request(&req).unwrap().data
+        );
+    }
 }
 
 #[test]
@@ -1054,6 +1083,58 @@ fn folded_forward_failure_stops_both_producers() {
         });
         assert!(matches!(retry, Err(hayro_interpret::RequestError::Failed)));
         assert_eq!((polls.get() - before_retry, used.count), (0, 0));
+    }
+}
+
+#[test]
+fn folded_flate_budget_error_preserves_the_overview_for_retry() {
+    let samples = [128; 13 * 11];
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(&samples, 13, 11, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&samples, 1);
+    let flate = (
+        "/Width 13 /Height 11 /BPC 8 /Filter /FlateDecode",
+        compressed.as_slice(),
+    );
+    let dct = (
+        "/Width 13 /Height 11 /BPC 8 /Filter /DCTDecode",
+        jpeg.as_slice(),
+    );
+    for (color, mask) in [(dct, flate), (flate, dct)] {
+        let bytes = common::one_page(
+            32,
+            "/Contents 4 0 R /Resources << /XObject << /I 5 0 R >> >>",
+            vec![
+                common::stream("", b"/I Do"),
+                common::stream(
+                    &format!(
+                        "/Subtype /Image /ColorSpace /DeviceGray {} /SMask 6 0 R",
+                        color.0
+                    ),
+                    color.1,
+                ),
+                common::stream(
+                    &format!("/Subtype /Image /ColorSpace /DeviceGray {}", mask.0),
+                    mask.1,
+                ),
+            ],
+        );
+        let (pdf, _) = Pdf::with_evidence(bytes, "").unwrap();
+        let mut source = from_pdf(&pdf).open_for_regions(None, |_| true).unwrap();
+        let req = jpeg_request((13, 11), [0, 0, 1, 1]);
+        assert_eq!(source.overview_grid(req.plane), Some((2, 2)));
+        allocations::refuse_once(samples.len());
+        assert_eq!(
+            source.request_with_overview(&req).err(),
+            Some(hayro_interpret::RequestError::Budget)
+        );
+        assert_eq!(source.overview_grid(req.plane), Some((2, 2)));
+        assert!(source.retarget_jpeg(None));
+        let (crop, overview) = source.request_with_overview(&req).unwrap();
+        assert_eq!(crop.data, [64, 128]);
+        assert_eq!(overview.unwrap().data, [64, 128].repeat(4));
     }
 }
 

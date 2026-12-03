@@ -356,21 +356,22 @@ impl<'a> JpegRows<'a> {
         let (w, h) = self.coded_dimensions();
         let columns = (w as usize).div_ceil(8);
         let rows = (h as usize).div_ceil(8);
-        // Each restart marker occupies two bytes and can occur at most once per MCU.
-        let restarts = (extent / 2 + 1)
-            .min(columns * rows)
-            .next_power_of_two()
-            .max(4);
-        let sparse = sparse_index_bytes(columns, rows);
-        let offsets = restarts.saturating_mul(if extent > u32::MAX as usize {
-            size_of::<usize>()
-        } else {
-            4
-        });
+        let max_mcus = columns * rows;
+        let offset_bytes = |interval: usize| {
+            let count = (extent / 2 + 1).min(max_mcus.div_ceil(interval));
+            let capacity = count.next_power_of_two().max(4);
+            capacity.saturating_mul(if extent > u32::MAX as usize {
+                size_of::<usize>()
+            } else {
+                size_of::<u32>()
+            })
+        };
         Ok(Some(match interval {
-            Some(0) => sparse,
-            Some(_) => offsets.saturating_add(TABLE_WORKSPACE),
-            None => sparse.max(offsets).saturating_add(TABLE_WORKSPACE),
+            Some(0) => sparse_index_bytes(columns, rows),
+            Some(interval) => offset_bytes(usize::from(interval)).saturating_add(TABLE_WORKSPACE),
+            None => sparse_index_bytes(columns, rows)
+                .max(offset_bytes(1))
+                .saturating_add(TABLE_WORKSPACE),
         }))
     }
 

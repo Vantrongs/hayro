@@ -859,6 +859,31 @@ impl PageBody {
     }
 }
 
+struct PageBodySink<'a>(Option<&'a mut dyn Write>);
+
+impl Write for PageBodySink<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0
+            .as_mut()
+            .map_or(Ok(data.len()), |out| retry_interrupted(|| out.write(data)))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .as_mut()
+            .map_or(Ok(()), |out| retry_interrupted(|| out.flush()))
+    }
+}
+
+fn retry_interrupted<T>(mut write: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match write() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn stream_page_body<'a>(
     output: &mut pdf_writer::StreamingPdf<impl Write>,
     id: Ref,
@@ -872,7 +897,7 @@ fn stream_page_body<'a>(
         StreamLength::Indirect(ctx.new_ref()),
         |dict| ctx.read_page(|ctx| body.entries(dict, page, ctx)),
         |out| {
-            let mut encoder = encoder(out);
+            let mut encoder = encoder(PageBodySink(Some(out)));
             let mut sink_loss = None;
             let decoded = page.try_page_stream_with(&mut |data| {
                 let (result, lost) = page.xref().apart(|| encoder.write_all(data));
@@ -880,16 +905,17 @@ fn stream_page_body<'a>(
                 result
             });
             page.xref().note(sink_loss);
-            match decoded {
-                Ok(()) => {}
-                Err(StreamError::Sink(e)) => return Err(e),
+            let result = match decoded {
+                Ok(()) => encoder.try_finish(),
+                Err(StreamError::Sink(e)) => Err(e),
                 Err(StreamError::Source(e)) => {
                     source_error = Some(e);
-                    return Err(io::Error::other("unreadable page contents"));
+                    Err(io::Error::other("unreadable page contents"))
                 }
-            }
-            encoder.finish()?;
-            Ok(())
+            };
+            // Dropping the encoder attempts to finish even after an error.
+            encoder.get_mut().0 = None;
+            result
         },
     );
     if let Some(e) = source_error {

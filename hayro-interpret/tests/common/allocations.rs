@@ -30,6 +30,7 @@ struct Tally {
 }
 
 thread_local! {
+    static REFUSE_ONCE: Cell<Option<usize>> = const { Cell::new(None) };
     static TALLY: Cell<Option<Tally>> = const { Cell::new(None) };
 }
 
@@ -61,14 +62,27 @@ pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, Allocations) {
     )
 }
 
+/// Refuses the next allocation of this size on the calling thread.
+pub(crate) fn refuse_once(size: usize) {
+    REFUSE_ONCE.set(Some(size));
+}
+
+fn refuse(size: usize) -> bool {
+    if REFUSE_ONCE.get() == Some(size) {
+        REFUSE_ONCE.set(None);
+        return true;
+    }
+    size > REFUSED
+}
+
 const REFUSED: usize = 1 << 30;
 
 struct Measuring;
 
-// SAFETY: forwards to `System`, only counting and refusing oversized requests.
+// SAFETY: forwards to `System`, counting requests and applying the test limits.
 unsafe impl GlobalAlloc for Measuring {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > REFUSED {
+        if refuse(layout.size()) {
             return std::ptr::null_mut();
         }
         // SAFETY: the caller's contract is `System`'s.
@@ -80,7 +94,7 @@ unsafe impl GlobalAlloc for Measuring {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > REFUSED {
+        if refuse(layout.size()) {
             return std::ptr::null_mut();
         }
         // SAFETY: as for `alloc`.
@@ -92,7 +106,7 @@ unsafe impl GlobalAlloc for Measuring {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if size > REFUSED {
+        if refuse(size) {
             return std::ptr::null_mut();
         }
         // SAFETY: as for `alloc`; `ptr` came from this allocator.
