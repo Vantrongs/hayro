@@ -8,7 +8,7 @@ use crate::color::ToLuma;
 use crate::interpret::state::ActiveTransferFunction;
 #[cfg(test)]
 use crate::{WarningSinkFn, cache::Cache};
-use bands::Bands;
+use bands::{Bands, NativeLayout};
 use hayro_syntax::object::stream::{DecodeFailure, OwnedStream};
 use kurbo::Affine;
 use std::sync::Arc;
@@ -119,7 +119,7 @@ impl ImageAsset {
                 return Ok(ImageSource {
                     asset: self.clone(),
                     layout: bands.layout,
-                    allow_overview: regions && bands.fits_overview(&fits),
+                    allow_overview: [regions && bands.fits_overview(&fits); 2],
                     bands: Some(bands),
                     band_budget: band_budget.get(),
                     regions,
@@ -173,7 +173,7 @@ impl ImageAsset {
             asset: self.clone(),
             bands: None,
             band_budget: 0,
-            allow_overview: false,
+            allow_overview: [false; 2],
             regions,
             hint,
             retry_scratch: None,
@@ -393,10 +393,10 @@ pub struct ImageSource {
     asset: ImageAsset,
     bands: Option<Bands>,
     band_budget: usize,
-    allow_overview: bool,
+    allow_overview: [bool; 2],
     regions: bool,
     hint: Option<(u32, u32)>,
-    retry_scratch: Option<Box<[[Option<bands::NativeLayout>; 2]; 2]>>,
+    retry_scratch: Option<Box<[[Option<NativeLayout>; 2]; 2]>>,
     token: Option<Arc<std::sync::atomic::AtomicBool>>,
     decoded: Option<Decoded>,
 }
@@ -419,12 +419,18 @@ impl ImageSource {
 
     /// Whether any producer serving the plane has a pending or validated JPEG region index.
     pub fn is_region_indexed(&self, plane: Plane) -> bool {
-        self.plane_bands(plane).any(Bands::is_region_indexed)
+        self.plane_layouts(plane)
+            .into_iter()
+            .flatten()
+            .any(|n| n.index.is_some())
     }
 
     /// Whether any producer serving the plane can still supply its one-shot full-plane JPEG overview.
     pub fn has_pending_overview(&self, plane: Plane) -> bool {
-        self.allow_overview && self.plane_bands(plane).any(Bands::has_pending_overview)
+        self.plane_layouts(plane)
+            .into_iter()
+            .flatten()
+            .any(|n| n.overview_pending)
     }
 
     /// Bytes retained in decoder checkpoints.
@@ -441,7 +447,7 @@ impl ImageSource {
             return false;
         }
         self.layout = bands.layout;
-        self.allow_overview = false;
+        self.allow_overview = [false; 2];
         self.hint = hint;
         true
     }
@@ -456,16 +462,7 @@ impl ImageSource {
         if grid.0 == 0 || grid.1 == 0 || grid.0 > p.width || grid.1 > p.height {
             return Err(RequestError::Invalid);
         }
-        let native = self
-            .bands
-            .as_ref()
-            .map(|b| b.scratch_layout(plane, false, self.allow_overview))
-            .or_else(|| {
-                self.retry_scratch
-                    .as_ref()
-                    .map(|layouts| layouts[plane as usize])
-            })
-            .unwrap_or([None; 2]);
+        let native = self.plane_layouts(plane);
         let reopening = if self.bands.is_none() {
             self.band_budget
         } else {
@@ -533,12 +530,14 @@ impl ImageSource {
         if let Some(decoded) = &self.decoded {
             rows_decoded = decoded.run(request.plane, &mut area, request.cancel)?;
         } else {
+            let entry_overview = [Plane::Image, Plane::Mask].map(|p| self.has_pending_overview(p));
             let obj = &self.asset.0.samples;
             let rows = area.rows();
             let columns = area.columns();
             let c = plane.format.channels();
-            let full =
-                self.allow_overview && columns == (0..plane.width) && rows == (0..plane.height);
+            let full = entry_overview[request.plane as usize]
+                && columns == (0..plane.width)
+                && rows == (0..plane.height);
             let mut y = rows.start;
             while y < rows.end {
                 if poll() {
@@ -570,12 +569,10 @@ impl ImageSource {
                             bands.release_overview();
                             return Err(error);
                         }
-                        if error == RequestError::Cancelled {
-                            self.allow_overview = false;
-                        }
+                        self.allow_overview = entry_overview;
                         self.retry_scratch =
                             Some(Box::new([Plane::Image, Plane::Mask].map(|plane| {
-                                bands.scratch_layout(plane, true, self.allow_overview)
+                                bands.scratch_layout(plane, true, entry_overview[plane as usize])
                             })));
                         self.bands = None;
                         return Err(error);
@@ -635,11 +632,13 @@ impl ImageSource {
         })
     }
 
-    fn plane_bands(&self, plane: Plane) -> impl Iterator<Item = &Bands> {
-        self.bands
-            .iter()
-            .flat_map(move |b| b.for_plane(plane))
-            .flatten()
+    fn plane_layouts(&self, plane: Plane) -> [Option<NativeLayout>; 2] {
+        if let Some(bands) = &self.bands {
+            return bands.scratch_layout(plane, false, self.allow_overview[plane as usize]);
+        }
+        self.retry_scratch
+            .as_ref()
+            .map_or([None; 2], |layouts| layouts[plane as usize])
     }
 }
 

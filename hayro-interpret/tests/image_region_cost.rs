@@ -593,6 +593,163 @@ fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
     assert_eq!(scratch(&unrestricted) - scratch(&bounded), 3000 * 2000 * 3);
 }
 
+fn gray_jpeg() -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(&[128; 64], 8, 8, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    jpeg
+}
+
+const GRAY_JPEG_DICT: &str = "/Width 8 /Height 8 /BPC 8 /Filter /DCTDecode";
+
+fn separate_gray_jpegs(jpeg: &[u8]) -> hayro_interpret::ImageAsset {
+    image_asset(
+        &format!("{GRAY_JPEG_DICT} /SMask 6 0 R"),
+        jpeg,
+        Some((&format!("{GRAY_JPEG_DICT} /Interpolate true"), jpeg)),
+    )
+}
+
+#[test]
+fn jpeg_overview_cap_includes_exactly_32_mib() {
+    const CAP: usize = 32 << 20;
+    let mut jpeg = gray_jpeg();
+    let sof = jpeg.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    for (width, height, bytes) in [(8192_u16, 4096_u16, CAP), (8283, 4051, CAP + 1)] {
+        assert_eq!(usize::from(width) * usize::from(height), bytes);
+        jpeg[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+        let asset = asset(
+            &format!("/Width {width} /Height {height} /BPC 8 /Filter /DCTDecode"),
+            &jpeg,
+        );
+        let admitted = asset.open_for_regions(None, |_| true).unwrap();
+        let bounded = asset.open_for_regions(None, |n| n < CAP).unwrap();
+        let scratch = |s: &hayro_interpret::ImageSource| {
+            s.request_scratch(Plane::Image, (1, 1)).unwrap()([0, 0, 1, 1])
+        };
+        assert!(admitted.is_region_indexed(Plane::Image));
+        assert!(bounded.is_region_indexed(Plane::Image));
+        assert_eq!(admitted.has_pending_overview(Plane::Image), bytes == CAP);
+        assert!(!bounded.has_pending_overview(Plane::Image));
+        assert_eq!(
+            scratch(&admitted) - scratch(&bounded),
+            if bytes == CAP { bytes } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn jpeg_image_and_mask_share_an_inclusive_overview_budget() {
+    let jpeg = gray_jpeg();
+    let single = asset(GRAY_JPEG_DICT, &jpeg);
+    let pair = separate_gray_jpegs(&jpeg);
+    let budget = |asset: &hayro_interpret::ImageAsset, regions| {
+        let quoted = std::cell::Cell::new(0);
+        let fits = |n| {
+            quoted.set(quoted.get().max(n));
+            true
+        };
+        if regions {
+            asset.open_for_regions(None, fits)
+        } else {
+            asset.open_with_budget(None, fits)
+        }
+        .unwrap();
+        quoted.get()
+    };
+    let exact = budget(&pair, false) + 2 * (budget(&single, true) - budget(&single, false));
+    let admitted = pair.open_for_regions(None, |n| n <= exact).unwrap();
+    let denied = pair.open_for_regions(None, |n| n < exact).unwrap();
+    for plane in [Plane::Image, Plane::Mask] {
+        assert!(admitted.is_region_indexed(plane));
+        assert!(denied.is_region_indexed(plane));
+        assert!(admitted.has_pending_overview(plane));
+        assert!(!denied.has_pending_overview(plane));
+        let scratch = |s: &hayro_interpret::ImageSource| {
+            s.request_scratch(plane, (1, 1)).unwrap()([0, 0, 1, 1])
+        };
+        assert_eq!(scratch(&admitted) - scratch(&denied), 8 * 8);
+    }
+}
+
+#[test]
+fn mask_decode_failure_preserves_image_overview_admission() {
+    let jpeg = encoded_baseline(1024, 1025, 0, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = image_asset(
+        "/Width 1024 /Height 1025 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 6 0 R",
+        &jpeg,
+        Some(("/Width 1 /Height 1 /BPC 8 /Filter /ASCIIHexDecode", b"G")),
+    );
+    let full = jpeg_request((1, 1), [0, 0, 1, 1]);
+    let expected = asset.open(None).unwrap().request(&full).unwrap().data;
+    let frame_bytes = 1024 * 1025 * 3;
+    let [pending, spent] = [false, true].map(|consume| {
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        if consume {
+            assert_eq!(source.request(&full).unwrap().data, expected);
+        }
+        let mask = ImageRequest {
+            plane: Plane::Mask,
+            ..full
+        };
+        assert!(matches!(
+            source.request(&mask),
+            Err(hayro_interpret::RequestError::Failed)
+        ));
+        assert!(source.is_region_indexed(Plane::Image));
+        assert_eq!(source.has_pending_overview(Plane::Image), !consume);
+        let scratch = source.request_scratch(full.plane, full.grid).unwrap()(full.window);
+        let (region, used) = allocations::measure(|| source.request(&full).unwrap());
+        assert_eq!(region.data, expected);
+        if consume {
+            assert!(used.largest < frame_bytes, "{used:?}");
+        } else {
+            assert_eq!(used.largest, frame_bytes);
+        }
+        assert!(used.peak <= scratch, "{used:?} > {scratch}");
+        assert!(!source.has_pending_overview(Plane::Image));
+        scratch
+    });
+    assert_eq!(pending - spent, frame_bytes);
+}
+
+#[test]
+fn cancellation_preserves_the_remaining_overview_on_each_jpeg_plane() {
+    use std::sync::atomic::Ordering;
+    let asset = separate_gray_jpegs(&gray_jpeg());
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    let token = source.cancel_token().unwrap();
+    for plane in [Plane::Image, Plane::Mask] {
+        let request = ImageRequest {
+            plane,
+            ..jpeg_request((1, 1), [0, 0, 1, 1])
+        };
+        token.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(matches!(
+                source.request(&request),
+                Err(hayro_interpret::RequestError::Cancelled)
+            ));
+            assert!(source.is_region_indexed(Plane::Image));
+            assert!(source.is_region_indexed(Plane::Mask));
+            assert_eq!(
+                source.has_pending_overview(Plane::Image),
+                plane == Plane::Image
+            );
+            assert!(source.has_pending_overview(Plane::Mask));
+        }
+        token.store(false, Ordering::Relaxed);
+        assert_eq!(source.request(&request).unwrap().data, [128]);
+        assert!(!source.has_pending_overview(Plane::Image));
+        assert_eq!(
+            source.has_pending_overview(Plane::Mask),
+            plane == Plane::Image
+        );
+    }
+}
+
 #[test]
 fn cold_crop_validates_entropy_and_container_extent() {
     let jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
@@ -730,17 +887,18 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
         }),
         Err(hayro_interpret::RequestError::Cancelled)
     ));
-    assert!(!source.is_region_indexed(Plane::Image));
-    assert!(!source.has_pending_overview(Plane::Image));
+    assert!(source.is_region_indexed(Plane::Image));
+    assert!(source.has_pending_overview(Plane::Image));
+    assert!(!source.is_region_indexed(Plane::Mask));
+    assert!(!source.has_pending_overview(Plane::Mask));
     assert!(!source.retarget_jpeg(None));
     assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
     let req = jpeg_request((1, 1), [0, 0, 1, 1]);
     let scratch = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
     let frame_bytes = 1024 * 1025 * 3;
     let (retry, used) = allocations::measure(|| source.request(&req).unwrap());
-    assert!(used.largest < frame_bytes, "{used:?}");
+    assert_eq!(used.largest, frame_bytes);
     assert!(used.peak <= scratch, "{used:?} > {scratch}");
-    assert!(scratch < frame_bytes, "{scratch}");
     assert_eq!(
         retry.data,
         asset.open(None).unwrap().request(&req).unwrap().data
@@ -759,6 +917,8 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
         Err(hayro_interpret::RequestError::Cancelled)
     ));
     assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(source.is_region_indexed(Plane::Image));
+    assert!(!source.has_pending_overview(Plane::Image));
     assert_eq!(
         source.request(&full).unwrap().data,
         asset.open(Some(grid)).unwrap().request(&full).unwrap().data

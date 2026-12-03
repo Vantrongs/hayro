@@ -417,7 +417,7 @@ impl Bands {
         true
     }
 
-    pub(super) fn for_plane(&self, plane: Plane) -> [Option<&Self>; 2] {
+    fn for_plane(&self, plane: Plane) -> [Option<&Self>; 2] {
         let mask_plane = if self.layout.mask.is_some() {
             Plane::Mask
         } else {
@@ -427,14 +427,6 @@ impl Bands {
             (plane == Plane::Image).then_some(self),
             self.mask.as_deref().filter(|_| plane == mask_plane),
         ]
-    }
-
-    pub(super) fn is_region_indexed(&self) -> bool {
-        self.try_index || self.indexed()
-    }
-
-    pub(super) fn has_pending_overview(&self) -> bool {
-        self.try_index || (self.indexed() && !self.window.data.is_empty())
     }
 
     pub(super) fn indexed(&self) -> bool {
@@ -840,14 +832,17 @@ impl Bands {
             } else {
                 b.window.base.div_ceil(b.stride as u64)
             };
-            let index = if fresh || b.try_index {
+            let build_index = fresh || b.try_index;
+            let index = if build_index {
                 b.index_budget
             } else {
                 b.indexed().then_some(0)
             };
             NativeLayout {
                 index,
-                overview,
+                overview_pending: overview
+                    && index.is_some()
+                    && (build_index || !b.window.data.is_empty()),
                 plane: (b.layout.image.width, b.layout.image.height),
                 bits: b.pixel_bits,
                 channels: b.pixel_bits / usize::from(b.bits) + usize::from(b.keyed),
@@ -892,8 +887,8 @@ fn band_rows(stride: usize) -> usize {
 
 #[derive(Clone, Copy)]
 pub(super) struct NativeLayout {
-    index: Option<usize>,
-    overview: bool,
+    pub(super) index: Option<usize>,
+    pub(super) overview_pending: bool,
     plane: (u32, u32),
     bits: usize,
     channels: usize,
@@ -929,12 +924,14 @@ impl NativeLayout {
         let indexed = self.index.map_or(0, |build| {
             // Two MCU stripes, their horizontal halo and the converter's packed rows.
             let stripes = (columns + 32).saturating_mul(4 * (2 * 16 + 1) * size_of::<i16>());
-            let overview =
-                if self.overview && build != 0 && mapped == [0, 0, self.plane.0, self.plane.1] {
-                    row.saturating_mul(self.plane.1 as usize)
-                } else {
-                    0
-                };
+            let overview = if self.overview_pending
+                && build != 0
+                && mapped == [0, 0, self.plane.0, self.plane.1]
+            {
+                row.saturating_mul(self.plane.1 as usize)
+            } else {
+                0
+            };
             stripes.saturating_add(build).saturating_add(overview)
         });
         indexed.saturating_add(rows.saturating_mul(
@@ -974,6 +971,9 @@ mod tests {
             .unwrap();
         assert!(source.is_region_indexed(Plane::Image));
         assert!(!source.has_pending_overview(Plane::Image));
+        let scratch =
+            |s: &ImageSource| s.request_scratch(Plane::Image, (1, 1)).unwrap()([0, 0, 1, 1]);
+        let consumed_scratch = scratch(&source);
         assert!(source.retarget_jpeg(Some((3, 2))));
         assert!(source.is_region_indexed(Plane::Image));
         assert!(!source.has_pending_overview(Plane::Image));
@@ -994,6 +994,7 @@ mod tests {
             .unwrap();
         assert!(buffered.is_region_indexed(Plane::Image));
         assert!(buffered.has_pending_overview(Plane::Image));
+        assert_eq!(scratch(&buffered), consumed_scratch);
     }
 
     #[test]
