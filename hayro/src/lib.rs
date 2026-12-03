@@ -383,7 +383,14 @@ pub fn render_into<'a>(
         device.ctx.push_clip_rect(&crop_box);
     }
 
+    let has_annotations = page.raw().contains_key(b"Annots");
+    if !has_annotations && let Some(entry) = &*cache.annotations.borrow() {
+        entry.appearances.clear_page();
+    }
     interpret_page_with_annotations(page, &mut state, &mut device, |state, device| {
+        if !has_annotations {
+            return;
+        }
         let appearances = cache.appearances(page, interpreter_settings);
         for annotation in appearances
             .page(page, render_settings.annotations, &View::of(page))

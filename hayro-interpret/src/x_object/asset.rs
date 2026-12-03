@@ -109,13 +109,17 @@ impl ImageAsset {
             return Err(RequestError::Budget);
         }
         let band_budget = std::cell::Cell::new(0);
-        match Bands::new(self, &token, hint, regions, &|bytes| {
+        match Bands::new(self, &token, hint, &|bytes| {
             record_approved(&band_budget, bytes, fits(bytes))
         }) {
-            Ok(bands) => {
+            Ok(mut bands) => {
+                if regions {
+                    bands.enable_regions()?;
+                }
                 return Ok(ImageSource {
                     asset: self.clone(),
                     layout: bands.layout,
+                    allow_overview: regions && bands.fits_overview(&fits),
                     bands: Some(bands),
                     band_budget: band_budget.get(),
                     regions,
@@ -169,6 +173,7 @@ impl ImageAsset {
             asset: self.clone(),
             bands: None,
             band_budget: 0,
+            allow_overview: false,
             regions,
             hint,
             retry_scratch: None,
@@ -388,6 +393,7 @@ pub struct ImageSource {
     asset: ImageAsset,
     bands: Option<Bands>,
     band_budget: usize,
+    allow_overview: bool,
     regions: bool,
     hint: Option<(u32, u32)>,
     retry_scratch: Option<Box<[[Option<bands::NativeLayout>; 2]; 2]>>,
@@ -425,6 +431,7 @@ impl ImageSource {
             return false;
         }
         self.layout = bands.layout;
+        self.allow_overview = false;
         self.hint = hint;
         true
     }
@@ -442,7 +449,7 @@ impl ImageSource {
         let native = self
             .bands
             .as_ref()
-            .map(|b| b.scratch_layout(plane, false))
+            .map(|b| b.scratch_layout(plane, false, self.allow_overview))
             .or_else(|| {
                 self.retry_scratch
                     .as_ref()
@@ -501,7 +508,8 @@ impl ImageSource {
         {
             return Err(RequestError::Invalid);
         }
-        if request.cancel.is_some_and(|c| c()) {
+        let poll = request.cancel.unwrap_or(&|| false);
+        if poll() {
             return Err(RequestError::Cancelled);
         }
         let mut area = Area::new(
@@ -519,43 +527,51 @@ impl ImageSource {
             let rows = area.rows();
             let columns = area.columns();
             let c = plane.format.channels();
-            let full = columns == (0..plane.width) && rows == (0..plane.height);
+            let full =
+                self.allow_overview && columns == (0..plane.width) && rows == (0..plane.height);
             let mut y = rows.start;
             while y < rows.end {
-                if request.cancel.is_some_and(|f| f()) {
+                if poll() {
                     if let Some(bands) = &mut self.bands {
                         bands.release_overview();
                     }
                     return Err(RequestError::Cancelled);
                 }
                 if self.bands.is_none() {
-                    self.bands = Some(Bands::new(
+                    let mut bands = Bands::new(
                         &self.asset,
                         self.token.as_ref().ok_or(RequestError::Failed)?,
                         self.hint,
-                        self.regions,
                         &|bytes| bytes <= self.band_budget,
-                    )?);
+                    )?;
+                    if self.regions {
+                        bands.enable_regions()?;
+                    }
+                    self.bands = Some(bands);
                 }
                 let bands = self.bands.as_mut().ok_or(RequestError::Failed)?;
                 let end = y
                     .saturating_add(bands.request_rows(request.plane, columns.len()) as u32)
                     .min(rows.end);
-                let band = match bands.read_band(request.plane, &columns, y, end, obj, full) {
+                let band = match bands.read_band(request.plane, &columns, y..end, obj, full, poll) {
                     Ok(result) => result,
                     Err(error) => {
-                        if bands.indexed() && self.layout.mask.is_none() && obj.mask.is_none() {
+                        if bands.indexed() && obj.mask.is_none() {
                             bands.release_overview();
                             return Err(error);
                         }
-                        self.retry_scratch = Some(Box::new(
-                            [Plane::Image, Plane::Mask]
-                                .map(|plane| bands.scratch_layout(plane, true)),
-                        ));
+                        self.retry_scratch =
+                            Some(Box::new([Plane::Image, Plane::Mask].map(|plane| {
+                                bands.scratch_layout(plane, true, self.allow_overview)
+                            })));
                         self.bands = None;
                         return Err(error);
                     }
                 };
+                if poll() {
+                    bands.release_overview();
+                    return Err(RequestError::Cancelled);
+                }
                 let solid_tail =
                     band.data.is_some() && end < rows.end && bands.past_samples(request.plane, y);
                 rows_decoded += band.rows;

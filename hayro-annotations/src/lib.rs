@@ -356,10 +356,7 @@ impl<'a> Appearances<'a> {
             visibility_loss,
             visibility: RefCell::new(visibility),
             fonts: Fonts::new(font_resolver),
-            fields: RefCell::new(Known {
-                objects: Objects::new(xref),
-                ..Known::default()
-            }),
+            fields: RefCell::default(),
         }
     }
 
@@ -380,6 +377,14 @@ impl<'a> Appearances<'a> {
             .replay(self.xref)
     }
 
+    /// Release cached data for the current annotation array and view.
+    pub fn clear_page(&self) {
+        let mut known = self.fields.borrow_mut();
+        if known.current.is_some() {
+            *known = Known::default();
+        }
+    }
+
     /// Return the selected appearances on a page of this document, in annotation order.
     pub fn page(
         &self,
@@ -389,21 +394,20 @@ impl<'a> Appearances<'a> {
     ) -> Rc<[Drawn<'a>]> {
         self.xref.note(self.visibility_loss);
         let Some(annots) = Annots::of(page.raw()) else {
+            self.clear_page();
             return Rc::from([]);
         };
         let key = (annots.id(), view.key());
         let mut known = self.fields.borrow_mut();
-        if let Some((array, view)) = known.current.replace(key) {
-            if array != key.0 {
-                *known = Known {
-                    current: Some(key),
-                    objects: Objects::new(self.xref),
-                    ..Known::default()
-                };
-            } else if view != key.1 {
-                known.generated.clear();
-                known.pages.clear();
-            }
+        if known.current.is_none_or(|(array, _)| array != key.0) {
+            *known = Known {
+                current: Some(key),
+                objects: Objects::new(self.xref),
+                ..Known::default()
+            };
+        } else if known.current.replace(key) != Some(key) {
+            known.generated.clear();
+            known.pages.clear();
         }
         drop(known);
         let View { visible, unit } = *view;

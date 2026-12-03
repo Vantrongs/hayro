@@ -195,7 +195,7 @@ fn a_colour_space_is_read_alike_whatever_page_came_before() {
 #[cfg(feature = "embed-fonts")]
 #[test]
 fn compressed_and_raw_programs_retain_the_same_storage() {
-    #[path = "../../hayro-syntax/tests/common/allocations.rs"]
+    #[path = "common/allocations.rs"]
     mod allocations;
     use hayro_font::{FontCache, StandardFont};
     use hayro_syntax::object::{ObjectIdentifier, Stream};

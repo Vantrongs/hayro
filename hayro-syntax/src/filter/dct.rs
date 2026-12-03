@@ -7,7 +7,7 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use core::ops::Range;
-use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::bytestream::{ZCursor, ZSeekFrom};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::colorspace::ColorSpace::CMYK;
 use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
@@ -85,8 +85,7 @@ pub struct JpegRows<'a> {
     incomplete_single_scan: bool,
     finished: bool,
     strict: bool,
-    extent: usize,
-    baseline: bool,
+    extent: Option<usize>,
     owned_input_bytes: usize,
 }
 
@@ -203,9 +202,8 @@ impl<'a> JpegRows<'a> {
             bytes[sof + 5..sof + 7].copy_from_slice(&(image_params.height as u16).to_be_bytes());
             bytes[sof + 7..sof + 9].copy_from_slice(&(image_params.width as u16).to_be_bytes());
         }
+        let extent = strict.then(|| pdf_jpeg_bytes(&data).len());
         // Suspension preserves short rows in truncated single-scan images.
-        let extent = pdf_jpeg_bytes(&data).len();
-        let baseline = data[sof + 1] == 0xc0;
         let incomplete_single_scan = !strict
             && !data.ends_with(&[0xff, 0xd9])
             && matches!(data[sof + 1], 0xc0 | 0xc1)
@@ -284,9 +282,25 @@ impl<'a> JpegRows<'a> {
             finished: false,
             strict,
             extent,
-            baseline,
             owned_input_bytes,
         })
+    }
+
+    fn pdf_extent(&mut self) -> Result<usize, DecodeFailure> {
+        if let Some(extent) = self.extent {
+            return Ok(extent);
+        }
+        let reader = self.decoder.inner_reader();
+        let invalid = |_| DecodeFailure::ImageDecode;
+        let position = reader.position().map_err(invalid)?;
+        reader.set_position(0).map_err(invalid)?;
+        let extent = reader
+            .consume_buffered(|data| pdf_jpeg_bytes(data).len())
+            .map_err(invalid)?
+            .ok_or(DecodeFailure::ImageDecode)?;
+        reader.seek(ZSeekFrom::Start(position)).map_err(invalid)?;
+        self.extent = Some(extent);
+        Ok(extent)
     }
 
     fn start(mut self, fits: &dyn Fn(usize) -> bool) -> Result<Self, DecodeFailure> {
@@ -308,15 +322,16 @@ impl<'a> JpegRows<'a> {
 
     /// Build a validated index, optionally decoding the full current scale in the same pass.
     pub fn into_regions(
-        self,
+        mut self,
         overview: Option<&mut [u8]>,
+        poll: &dyn Fn() -> bool,
     ) -> Result<Option<JpegRegions<'a>>, DecodeFailure> {
         let scale = self
             .decoder
             .options()
             .jpeg_get_scale()
             .unwrap_or(JpegScale::Full);
-        let retained = self.owned_input_bytes + self.decoder.metadata_bytes();
+        let extent = self.pdf_extent()?;
         let colorspace = self.colorspace;
         let indexed = match overview {
             Some(out) => {
@@ -326,21 +341,27 @@ impl<'a> JpegRows<'a> {
                     .ok_or(DecodeFailure::ImageDecode)?;
                 let result = self
                     .decoder
-                    .into_indexed_with_scaled_output(scale, out)
+                    .into_indexed_with_scaled_output_with_poll(scale, out, poll)
                     .map_err(decode_failure)?;
                 if result.is_some() {
                     transform(colorspace, &mut out[..size]);
                 }
                 result
             }
-            None => self.decoder.into_indexed().map_err(decode_failure)?,
+            None => self
+                .decoder
+                .into_indexed_with_poll(poll)
+                .map_err(decode_failure)?,
         };
         let Some(decoder) = indexed else {
             return Ok(None);
         };
-        if decoder.eoi_offset() != self.extent {
+        if decoder.eoi_offset() != extent {
             return Err(DecodeFailure::ImageDecode);
         }
+        let retained = self
+            .owned_input_bytes
+            .saturating_add(decoder.metadata_bytes());
         Ok(Some(JpegRegions {
             decoder,
             retained,
@@ -349,26 +370,27 @@ impl<'a> JpegRows<'a> {
     }
 
     /// Upper bound for the entropy index while it is being built.
-    pub fn index_scratch(&self) -> Option<usize> {
-        if !self.baseline {
-            return None;
+    pub fn index_scratch(&mut self) -> Result<Option<usize>, DecodeFailure> {
+        if !self.decoder.can_index().map_err(decode_failure)? {
+            return Ok(None);
         }
+        let extent = self.pdf_extent()?;
         let (w, h) = self.coded_dimensions();
         let columns = (w as usize).div_ceil(8);
         let rows = (h as usize).div_ceil(8);
         // A restart needs a marker and entropy, and can occur at most once per MCU.
-        let restarts = (self.extent / 3 + 1)
+        let restarts = (extent / 3 + 1)
             .min(columns * rows)
             .next_power_of_two()
             .max(4);
         let sparse = (rows * columns.div_ceil(32) * 128).min(2 << 20);
-        Some(
-            sparse.max(restarts.saturating_mul(if self.extent > u32::MAX as usize {
+        Ok(Some(sparse.max(restarts.saturating_mul(
+            if extent > u32::MAX as usize {
                 size_of::<usize>()
             } else {
                 4
-            })),
-        )
+            },
+        ))))
     }
 
     /// Bytes reserved for the decoder workspace and owned compressed input.
@@ -405,7 +427,7 @@ impl<'a> JpegRows<'a> {
 
     fn decode_whole(mut self) -> Option<FilterResult<'static>> {
         let mut data = self.decoder.decode().ok()?;
-        if self.strict && Some(self.extent) != self.decoder.eoi_offset() {
+        if self.strict && self.extent != self.decoder.eoi_offset() {
             return None;
         }
         transform(self.colorspace, &mut data);
@@ -439,7 +461,7 @@ impl<'a> JpegRows<'a> {
             return Err(DecodeFailure::ImageDecode);
         }
         drop(session);
-        if finished && self.strict && Some(self.extent) != self.decoder.eoi_offset() {
+        if finished && self.strict && self.extent != self.decoder.eoi_offset() {
             return Err(DecodeFailure::ImageDecode);
         }
         self.finished = finished;
@@ -510,6 +532,7 @@ impl JpegRegions<'_> {
         columns: Range<u32>,
         rows: Range<u32>,
         out: &mut [u8],
+        poll: &dyn Fn() -> bool,
     ) -> Result<(), DecodeFailure> {
         let len = columns
             .len()
@@ -517,11 +540,12 @@ impl JpegRegions<'_> {
             .and_then(|n| n.checked_mul(self.decoder.output_colorspace().num_components()))
             .ok_or(DecodeFailure::ImageDecode)?;
         self.decoder
-            .decode_region_into(
+            .decode_region_into_with_poll(
                 self.scale,
                 columns.start as usize..columns.end as usize,
                 rows.start as usize..rows.end as usize,
                 out,
+                poll,
             )
             .map_err(decode_failure)?;
         transform(self.decoder.output_colorspace(), &mut out[..len]);

@@ -7,7 +7,7 @@ use hayro_interpret::{
 use hayro_syntax::Pdf;
 use kurbo::BezPath;
 
-#[path = "../../hayro-syntax/tests/common/allocations.rs"]
+#[path = "common/allocations.rs"]
 mod allocations;
 mod common;
 
@@ -441,13 +441,24 @@ fn malformed_mask_prefix_preserves_the_decoded_color_plane() {
 }
 
 fn baseline(interval: u16, sampling: jpeg_encoder::SamplingFactor) -> Vec<u8> {
-    let pixels: Vec<_> = (0..547 * 99 * 3).map(|i| (i ^ (i / 91)) as u8).collect();
+    encoded_baseline(547, 99, interval, sampling)
+}
+
+fn encoded_baseline(
+    width: u16,
+    height: u16,
+    interval: u16,
+    sampling: jpeg_encoder::SamplingFactor,
+) -> Vec<u8> {
+    let pixels: Vec<_> = (0..usize::from(width) * usize::from(height) * 3)
+        .map(|i| (i ^ (i / 91)) as u8)
+        .collect();
     let mut jpeg = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 83);
     encoder.set_restart_interval(interval);
     encoder.set_sampling_factor(sampling);
     encoder
-        .encode(&pixels, 547, 99, jpeg_encoder::ColorType::Rgb)
+        .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
         .unwrap();
     jpeg.extend_from_slice(b" \r\n\t");
     jpeg
@@ -511,6 +522,64 @@ fn jpeg_overview_and_reverse_crops_share_the_index_across_scales() {
 }
 
 #[test]
+fn one_bin_full_extent_stays_within_the_cold_request_budget() {
+    use jpeg_encoder::SamplingFactor::{F_4_1, R_4_2_0};
+    const LIMIT: usize = 2 << 20;
+    for (sampling, supported) in [(R_4_2_0, true), (F_4_1, false)] {
+        let data = encoded_baseline(1024, 1025, 0, sampling);
+        let asset = asset(
+            "/Width 1024 /Height 1025 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            &data,
+        );
+        let req = jpeg_request((1, 1), [0, 0, 1, 1]);
+        let mut sequential = asset.open(None).unwrap();
+        let expected = sequential.request(&req).unwrap();
+        let mut source = asset.open_for_regions(None, |n| n <= LIMIT).unwrap();
+        let scratch = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
+        assert!(scratch <= LIMIT, "{sampling:?}: {scratch}");
+        let (actual, used) = allocations::measure(|| source.request(&req).unwrap());
+        assert!(used.peak <= scratch, "{sampling:?}: {used:?} > {scratch}");
+        assert_eq!(actual.data, expected.data);
+        assert_eq!(source.retarget_jpeg(None), supported);
+        let generous = asset.open_for_regions(None, |_| true).unwrap();
+        let full = generous.request_scratch(req.plane, req.grid).unwrap()(req.window);
+        if supported {
+            assert_eq!(full - scratch, 1024 * 1025 * 3);
+        } else {
+            assert_eq!(full, scratch);
+            let fresh = asset.open(None).unwrap();
+            assert_eq!(
+                full,
+                fresh.request_scratch(req.plane, req.grid).unwrap()(req.window)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
+    let mut jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let sof = jpeg.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    jpeg[sof + 5..sof + 7].copy_from_slice(&16_000_u16.to_be_bytes());
+    jpeg[sof + 7..sof + 9].copy_from_slice(&24_000_u16.to_be_bytes());
+    let asset = asset(
+        "/Width 24000 /Height 16000 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        &jpeg,
+    );
+    let bounded = asset.open_for_regions(None, |n| n <= 32 << 20).unwrap();
+    let unrestricted = asset.open_for_regions(None, |_| true).unwrap();
+    let scratch = |s: &hayro_interpret::ImageSource| {
+        s.request_scratch(Plane::Image, (1, 1)).unwrap()([0, 0, 1, 1])
+    };
+    assert!(scratch(&unrestricted) < 32 << 20);
+    assert_eq!(scratch(&bounded), scratch(&unrestricted));
+    let eighth = Some((3000, 2000));
+    let bounded = asset.open_for_regions(eighth, |n| n <= 8 << 20).unwrap();
+    let unrestricted = asset.open_for_regions(eighth, |_| true).unwrap();
+    assert_eq!(scratch(&unrestricted) - scratch(&bounded), 3000 * 2000 * 3);
+}
+
+#[test]
 fn cold_crop_validates_entropy_and_container_extent() {
     let jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
     let rst = jpeg
@@ -569,6 +638,29 @@ fn unsupported_index_keeps_sequential_samples() {
 }
 
 #[test]
+fn indexed_checkpoint_includes_metadata_after_the_scan() {
+    let jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let checkpoint = |data: &[u8]| {
+        let asset = asset(
+            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            data,
+        );
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        source
+            .request(&jpeg_request((547, 99), [0, 0, 1, 1]))
+            .unwrap();
+        source.checkpoint_bytes()
+    };
+    let original = checkpoint(&jpeg);
+    let mut tagged = jpeg.clone();
+    let eoi = tagged.windows(2).rposition(|b| b == [0xff, 0xd9]).unwrap();
+    let mut app1 = b"\xff\xe1\xc0\x08Exif\0\0".to_vec();
+    app1.resize(app1.len() + 0xc000, 0);
+    tagged.splice(eoi..eoi, app1);
+    assert!(checkpoint(&tagged) >= original + 0xc000);
+}
+
+#[test]
 fn jpeg_crop_workspace_and_checkpoint_cover_their_allocations() {
     for interval in [0, 7] {
         let data = baseline(interval, jpeg_encoder::SamplingFactor::R_4_2_0);
@@ -597,6 +689,72 @@ fn jpeg_crop_workspace_and_checkpoint_cover_their_allocations() {
             "scratch {bound}, actual {measured:?}"
         );
     }
+}
+
+#[test]
+fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
+    let data = encoded_baseline(1024, 1025, 7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = asset(
+        "/Width 1024 /Height 1025 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        &data,
+    );
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    let token = source.cancel_token().unwrap();
+    let req = jpeg_request((1024, 1025), [1000, 1000, 1001, 1001]);
+    let calls = std::cell::Cell::new(0);
+    let poll = || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 4
+    };
+    assert!(matches!(
+        source.request(&ImageRequest {
+            cancel: Some(&poll),
+            ..req
+        }),
+        Err(hayro_interpret::RequestError::Cancelled)
+    ));
+    assert!(!source.retarget_jpeg(None));
+    assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        source.request(&req).unwrap().data,
+        asset.open(None).unwrap().request(&req).unwrap().data
+    );
+    let grid = (128, 129);
+    assert!(source.retarget_jpeg(Some(grid)));
+    let full = jpeg_request(grid, [0, 0, grid.0, grid.1]);
+    calls.set(0);
+    assert!(matches!(
+        source.request(&ImageRequest {
+            cancel: Some(&poll),
+            ..full
+        }),
+        Err(hayro_interpret::RequestError::Cancelled)
+    ));
+    assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        source.request(&full).unwrap().data,
+        asset.open(Some(grid)).unwrap().request(&full).unwrap().data
+    );
+}
+
+#[test]
+fn a_single_band_honors_cancellation_on_completion() {
+    let image = asset("/Width 1 /Height 1 /BPC 8", &[42]);
+    let mut source = image.open(None).unwrap();
+    let req = jpeg_request((1, 1), [0, 0, 1, 1]);
+    let calls = std::cell::Cell::new(0);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 3
+    };
+    assert!(matches!(
+        source.request(&ImageRequest {
+            cancel: Some(&cancel),
+            ..req
+        }),
+        Err(hayro_interpret::RequestError::Cancelled)
+    ));
+    assert_eq!(source.request(&req).unwrap().data, [42]);
 }
 
 #[test]

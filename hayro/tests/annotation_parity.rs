@@ -172,11 +172,13 @@ fn navigating_pages_releases_the_previous_generated_appearance() {
         objects
             .push(format!("<< /Subtype /Square /Rect [{i} 15 90 80] /IC [0 1 0] >>").into_bytes());
     }
-    objects[1] = format!("<< /Type /Pages /Count 24 /Kids [{kids}] >>").into_bytes();
+    write!(kids, "{} 0 R", objects.len() + 1).unwrap();
+    objects.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 128 96] >>".to_vec());
+    objects[1] = format!("<< /Type /Pages /Count 25 /Kids [{kids}] >>").into_bytes();
     let pdf = Pdf::new(fixtures::file(&objects, "")).unwrap();
     let cache = Appearances::new(pdf.xref(), InterpreterSettings::default().font_resolver);
     let mut previous = None;
-    for page in pdf.pages().iter() {
+    for page in &pdf.pages()[..24] {
         let seen = cache.page(page, AnnotationSelection::View, &View::of(page));
         assert!(Rc::ptr_eq(
             &seen,
@@ -189,4 +191,23 @@ fn navigating_pages_releases_the_previous_generated_appearance() {
             assert!(old.upgrade().is_none());
         }
     }
+    let blank = &pdf.pages()[24];
+    use hayro::hayro_interpret::{
+        Context, DummyDevice, InterpreterCache, interpret_page_with_annotations,
+    };
+    let mut context = Context::new(
+        kurbo::Affine::IDENTITY,
+        View::of(blank).visible(),
+        &InterpreterCache::new(),
+        pdf.xref(),
+        InterpreterSettings::default(),
+    );
+    interpret_page_with_annotations(blank, &mut context, &mut DummyDevice, |_, _| {
+        assert!(
+            cache
+                .page(blank, AnnotationSelection::View, &View::of(blank))
+                .is_empty()
+        );
+    });
+    assert!(previous.unwrap().upgrade().is_none());
 }

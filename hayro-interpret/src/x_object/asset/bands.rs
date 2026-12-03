@@ -98,17 +98,15 @@ impl Bands {
         asset: &ImageAsset,
         token: &Arc<AtomicBool>,
         hint: Option<(u32, u32)>,
-        regions: bool,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<Self, RequestError> {
-        Self::from_stream(&asset.0.samples, token.clone(), hint, regions, fits)
+        Self::from_stream(&asset.0.samples, token.clone(), hint, fits)
     }
 
     fn from_stream(
         obj: &Samples<OwnedStream>,
         token: Arc<AtomicBool>,
         hint: Option<(u32, u32)>,
-        regions: bool,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<Self, RequestError> {
         if obj.in_data != 0 {
@@ -119,7 +117,6 @@ impl Bands {
                 obj.mask.as_deref().ok_or(RequestError::Failed)?,
                 token.clone(),
                 None,
-                regions,
                 fits,
             )?))
         } else {
@@ -240,11 +237,8 @@ impl Bands {
         let bands = Self {
             producer_budget: producer_budget.get(),
             target,
-            index_budget: reader.with_dependent(|_, r| match r {
-                Producer::Jpeg(jpeg) if regions => jpeg.index_scratch(),
-                _ => None,
-            }),
-            try_index: regions,
+            index_budget: None,
+            try_index: false,
             reducible,
             decoder_scratch,
             mask,
@@ -271,6 +265,41 @@ impl Bands {
             return Err(RequestError::Budget);
         }
         Ok(bands)
+    }
+
+    pub(super) fn enable_regions(&mut self) -> Result<(), RequestError> {
+        if let Some(mask) = &mut self.mask {
+            mask.enable_regions()?;
+        }
+        self.index_budget = self.reader.with_dependent_mut(|_, r| match r {
+            Producer::Jpeg(jpeg) => jpeg.index_scratch(),
+            _ => Ok(None),
+        })?;
+        self.try_index = self.index_budget.is_some();
+        Ok(())
+    }
+
+    pub(super) fn fits_overview(&self, fits: &dyn Fn(usize) -> bool) -> bool {
+        const MAX_OVERVIEW_BYTES: usize = 32 << 20;
+        let mut frames = 0_usize;
+        let mut indexes = 0_usize;
+        for plane in std::iter::once(self).chain(self.mask.as_deref()) {
+            if let Some(build) = plane.index_budget {
+                frames = frames.saturating_add(
+                    plane
+                        .stride
+                        .saturating_mul(plane.layout.image.height as usize),
+                );
+                indexes = indexes.saturating_add(build);
+            }
+        }
+        frames != 0
+            && frames <= MAX_OVERVIEW_BYTES
+            && fits(
+                self.open_bytes()
+                    .saturating_add(frames)
+                    .saturating_add(indexes),
+            )
     }
 
     fn open_bytes(&self) -> usize {
@@ -406,8 +435,9 @@ impl Bands {
         &mut self,
         obj: &Samples<OwnedStream>,
         full: bool,
+        poll: &dyn Fn() -> bool,
     ) -> Result<(), RequestError> {
-        if !std::mem::take(&mut self.try_index) || self.index_budget.is_none() {
+        if !std::mem::take(&mut self.try_index) {
             return Ok(());
         }
         if self.token.load(std::sync::atomic::Ordering::Relaxed) {
@@ -430,7 +460,7 @@ impl Bands {
                     Vec::new()
                 };
                 let Some(index) = jpeg
-                    .into_regions(full.then_some(overview.as_mut_slice()))
+                    .into_regions(full.then_some(overview.as_mut_slice()), poll)
                     .map_err(RequestError::from)?
                 else {
                     return Ok(true);
@@ -538,6 +568,7 @@ impl Bands {
         first: u32,
         end: u32,
         obj: &Samples<OwnedStream>,
+        poll: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, RequestError> {
         let stored = self.stored_bytes();
         let start = u64::from(first).saturating_mul(self.stride as u64);
@@ -563,7 +594,7 @@ impl Bands {
                 if let Producer::Indexed(index) = r {
                     if self.window.data.is_empty() {
                         return index
-                            .read(columns.clone(), first..end, &mut native)
+                            .read(columns.clone(), first..end, &mut native, poll)
                             .map_err(RequestError::from);
                     }
                     for (dy, dst) in native.chunks_exact_mut(row_len).enumerate() {
@@ -660,14 +691,15 @@ impl Bands {
         &mut self,
         plane: Plane,
         columns: &std::ops::Range<u32>,
-        first: u32,
-        end: u32,
+        rows: std::ops::Range<u32>,
         obj: &Samples<OwnedStream>,
         full: bool,
+        poll: &dyn Fn() -> bool,
     ) -> Result<Band, RequestError> {
+        let (first, end) = (rows.start, rows.end);
         let combined = self.mask.is_some() && self.layout.mask.is_none();
         let (ready, mut rows, mut bytes) = if plane == Plane::Image {
-            self.prepare_index(obj, full)?;
+            self.prepare_index(obj, full, poll)?;
             self.advance(first, end, obj)?
         } else {
             (true, 0, 0)
@@ -680,7 +712,7 @@ impl Bands {
         let mut ready = ready;
         if ready && (plane == Plane::Mask || combined) {
             let mask = self.mask.as_mut().ok_or(RequestError::Failed)?;
-            mask.prepare_index(obj.mask.as_deref().ok_or(RequestError::Failed)?, full)?;
+            mask.prepare_index(obj.mask.as_deref().ok_or(RequestError::Failed)?, full, poll)?;
             let (done, m, n) =
                 mask.advance(first, end, obj.mask.as_deref().ok_or(RequestError::Failed)?)?;
             ready = done;
@@ -698,7 +730,7 @@ impl Bands {
             let end_col = prefix.max(columns.start).saturating_add(1).min(columns.end);
             let cropped = columns.start..end_col;
             band.width = cropped.len();
-            band.data = Some(self.read_samples(plane, &cropped, first, end, obj)?);
+            band.data = Some(self.read_samples(plane, &cropped, first, end, obj, poll)?);
             if plane == Plane::Image && self.indexed() {
                 band.rows += end - first;
             }
@@ -717,17 +749,18 @@ impl Bands {
         first: u32,
         end: u32,
         obj: &Samples<OwnedStream>,
+        poll: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, RequestError> {
         if self.mask.is_none() || plane == Plane::Image && self.layout.mask.is_some() {
-            return self.samples(columns, first, end, obj);
+            return self.samples(columns, first, end, obj, poll);
         }
         let mask_obj = obj.mask.as_deref().ok_or(RequestError::Failed)?;
         let mask = self.mask.as_mut().unwrap();
         if plane == Plane::Mask {
-            return mask.samples(columns, first, end, mask_obj);
+            return mask.samples(columns, first, end, mask_obj, poll);
         }
-        let mut alpha = mask.samples(columns, first, end, mask_obj)?;
-        let mut color = self.samples(columns, first, end, obj)?;
+        let mut alpha = mask.samples(columns, first, end, mask_obj, poll)?;
+        let mut color = self.samples(columns, first, end, obj, poll)?;
         if self.keyed {
             // Matte rows without stored colour have zero coverage even with an opaque mask.
             let bytes = self.stored_bytes();
@@ -772,7 +805,12 @@ impl Bands {
         }
     }
 
-    pub(super) fn scratch_layout(&self, plane: Plane, fresh: bool) -> [Option<NativeLayout>; 2] {
+    pub(super) fn scratch_layout(
+        &self,
+        plane: Plane,
+        fresh: bool,
+        overview: bool,
+    ) -> [Option<NativeLayout>; 2] {
         let native = |b: &Self| {
             let finished = b
                 .reader
@@ -789,6 +827,7 @@ impl Bands {
             };
             NativeLayout {
                 index,
+                overview,
                 plane: (b.layout.image.width, b.layout.image.height),
                 bits: b.pixel_bits,
                 channels: b.pixel_bits / usize::from(b.bits) + usize::from(b.keyed),
@@ -840,6 +879,7 @@ fn band_rows(stride: usize) -> usize {
 #[derive(Clone, Copy)]
 pub(super) struct NativeLayout {
     index: Option<usize>,
+    overview: bool,
     plane: (u32, u32),
     bits: usize,
     channels: usize,
@@ -875,11 +915,12 @@ impl NativeLayout {
         let indexed = self.index.map_or(0, |build| {
             // Two MCU stripes, their horizontal halo and the converter's packed rows.
             let stripes = (columns + 32).saturating_mul(4 * (2 * 16 + 1) * size_of::<i16>());
-            let overview = if build != 0 && mapped == [0, 0, self.plane.0, self.plane.1] {
-                row.saturating_mul(self.plane.1 as usize)
-            } else {
-                0
-            };
+            let overview =
+                if self.overview && build != 0 && mapped == [0, 0, self.plane.0, self.plane.1] {
+                    row.saturating_mul(self.plane.1 as usize)
+                } else {
+                    0
+                };
             stripes.saturating_add(build).saturating_add(overview)
         });
         indexed.saturating_add(rows.saturating_mul(

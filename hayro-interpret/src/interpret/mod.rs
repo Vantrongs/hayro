@@ -130,7 +130,7 @@ pub fn interpret_page_with_annotations<'a, D: Device<'a>>(
     if content.contains(RenderContent::PAGE) {
         interpret(page.typed_operations(), page.resources(), context, device);
     }
-    if content.contains(RenderContent::ANNOTATIONS) && page.raw().contains_key(ANNOTS) {
+    if content.contains(RenderContent::ANNOTATIONS) {
         annotations(context, device);
     }
     context.content_owner = parent;
