@@ -271,6 +271,7 @@ impl<'a> FontCache<'a> {
         ProgramLoader {
             font_resolver,
             cache: &self.0.programs,
+            embedded: &self.0.embedded,
         }
     }
 }
@@ -604,6 +605,7 @@ impl FontStretch {
 struct FontCacheInner<'a> {
     fonts: RefCell<FxHashMap<u128, Option<Font<'a>>>>,
     programs: ProgramMap,
+    embedded: RefCell<hayro_syntax::hash::Map<u128, Vec<FontProgram>>>,
 }
 
 type ProgramMap = RefCell<FxHashMap<u128, Option<FontProgram>>>;
@@ -617,6 +619,7 @@ pub(crate) struct FontLoader<'l> {
 pub(crate) struct ProgramLoader<'l> {
     font_resolver: &'l FontResolverFn,
     cache: &'l ProgramMap,
+    embedded: &'l RefCell<hayro_syntax::hash::Map<u128, Vec<FontProgram>>>,
 }
 
 impl ProgramLoader<'_> {
@@ -624,10 +627,20 @@ impl ProgramLoader<'_> {
         let key = hash128(&("font program", stream.cache_key()));
 
         self.get_or_insert_with(key, || {
-            FontProgram::new(
-                Arc::new(stream.as_root().decoded_data().ok()?.into_owned()),
-                0,
-            )
+            let data = stream.as_root().decoded_data().ok()?;
+            let hash = program::content_hash(&data, 0);
+            let mut embedded = self.embedded.borrow_mut();
+            if let Some(program) = embedded.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|p| p.data().as_ref().as_ref() == data.as_ref())
+            }) {
+                return Some(program.clone());
+            }
+            let program =
+                FontProgram::with_hash(Arc::new(data.into_owned().into_boxed_slice()), 0, hash)?;
+            embedded.entry(hash).or_default().push(program.clone());
+            Some(program)
         })
     }
 
@@ -934,5 +947,63 @@ mod tests {
         assert_eq!(map("uni000A0020").as_deref(), Some("\n "));
         assert_eq!(map("u41"), None);
         assert_eq!(map("u110000"), None);
+    }
+}
+
+#[cfg(test)]
+mod embedded {
+    use super::*;
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::ObjectIdentifier;
+
+    #[test]
+    fn dictionaries_keep_their_own_glyphs_and_metrics_when_programs_match() {
+        let mut file = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n".to_vec();
+        let sans = include_bytes!("../assets/FoxitSans.pfb").as_slice();
+        let serif = include_bytes!("../assets/FoxitSerif.pfb").as_slice();
+        for (i, (program, glyph, width, unicode)) in [
+            (sans, "A", 340, "03b1"),
+            (sans, "B", 680, "03b2"),
+            (serif, "A", 420, "03b1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 3 + i * 3;
+            file.extend(format!("{id} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Example /FirstChar 65 /LastChar 65 /Widths [{width}] /Encoding << /Differences [65 /{glyph}] >> /FontDescriptor << /FontFile3 {} 0 R >> /ToUnicode {} 0 R >> endobj\n",id+1,id+2).bytes());
+            let cmap = format!(
+                "begincmap 1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <{unicode}> endbfchar endcmap"
+            );
+            for (id, bytes) in [(id + 1, program), (id + 2, cmap.as_bytes())] {
+                file.extend(format!("{id} 0 obj << /Length {} >>\nstream\n", bytes.len()).bytes());
+                file.extend_from_slice(bytes);
+                file.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+        }
+        file.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF");
+        let pdf = Pdf::new(file).unwrap();
+        let cache = FontCache::new();
+        let font_resolver: FontResolverFn = Arc::new(|_| None);
+        let cmap_resolver: CMapResolverFn = Arc::new(|_| None);
+        let [a, b, c] = [3, 6, 9].map(|id| {
+            let dict = pdf.xref().get(ObjectIdentifier::new(id, 0)).unwrap();
+            let font = cache.font(&dict, &font_resolver, &cmap_resolver).unwrap();
+            let FontGlyph::Outline(g) = font.glyph(font.map_code(65), 65) else {
+                panic!()
+            };
+            g
+        });
+        assert!(Arc::ptr_eq(a.program.data(), b.program.data()));
+        assert!(!Arc::ptr_eq(a.program.data(), c.program.data()));
+        assert!(!a.outline().is_empty());
+        assert_ne!(a.outline(), b.outline());
+        assert_eq!(
+            (a.advance_width(), b.advance_width()),
+            (Some(340.), Some(680.))
+        );
+        assert_eq!(
+            (a.as_unicode(), b.as_unicode()),
+            (Some(BfString::Char('α')), Some(BfString::Char('β')))
+        );
     }
 }

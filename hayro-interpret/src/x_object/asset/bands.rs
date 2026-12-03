@@ -1,7 +1,7 @@
 use super::*;
 use crate::x_object::decode::{convert_band, premultiply, unblend_matte};
 use hayro_syntax::Filter;
-use hayro_syntax::object::stream::{DecodedReader, ImageData as Metadata, JpegRows};
+use hayro_syntax::object::stream::{DecodedReader, ImageData as Metadata, JpegRegions, JpegRows};
 use std::sync::atomic::AtomicBool;
 
 const BAND_BYTES: usize = 128 * 1024;
@@ -49,6 +49,7 @@ enum Producer<'a> {
     Finished,
     Packed(Vec<u8>),
     Jpeg(Box<JpegRows<'a>>),
+    Indexed(Box<JpegRegions<'a>>),
     Filter(Box<DecodedReader<'a>>),
 }
 
@@ -68,6 +69,9 @@ pub(super) struct Bands {
     target: Option<(u32, u32)>,
 
     token: Arc<AtomicBool>,
+    index_budget: Option<usize>,
+    try_index: bool,
+    reducible: bool,
     window: Window,
     bytes: u64,
     eof: bool,
@@ -94,15 +98,17 @@ impl Bands {
         asset: &ImageAsset,
         token: &Arc<AtomicBool>,
         hint: Option<(u32, u32)>,
+        regions: bool,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<Self, RequestError> {
-        Self::from_stream(&asset.0.samples, token.clone(), hint, fits)
+        Self::from_stream(&asset.0.samples, token.clone(), hint, regions, fits)
     }
 
     fn from_stream(
         obj: &Samples<OwnedStream>,
         token: Arc<AtomicBool>,
         hint: Option<(u32, u32)>,
+        regions: bool,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<Self, RequestError> {
         if obj.in_data != 0 {
@@ -113,20 +119,20 @@ impl Bands {
                 obj.mask.as_deref().ok_or(RequestError::Failed)?,
                 token.clone(),
                 None,
+                regions,
                 fits,
             )?))
         } else {
             None
         };
         let cs = obj.color_space.as_ref().ok_or(RequestError::Failed)?;
-        let target = hint.filter(|_| {
-            obj.kind == ImageKind::Image
-                && mask.is_none()
-                && obj.key.is_none()
-                && cs.is_device_gray_or_rgb()
-                && obj.transfer_function.is_none()
-                && obj.decode.is_none()
-        });
+        let reducible = obj.kind == ImageKind::Image
+            && mask.is_none()
+            && obj.key.is_none()
+            && cs.is_device_gray_or_rgb()
+            && obj.transfer_function.is_none()
+            && obj.decode.is_none();
+        let target = hint.filter(|_| reducible);
         let mask_bytes = mask.as_ref().map_or(0, |m| m.open_bytes());
         let keyed = obj.transparent_tail(cs.num_components());
         let channels = usize::from(cs.num_components());
@@ -234,6 +240,12 @@ impl Bands {
         let bands = Self {
             producer_budget: producer_budget.get(),
             target,
+            index_budget: reader.with_dependent(|_, r| match r {
+                Producer::Jpeg(jpeg) if regions => jpeg.index_scratch(),
+                _ => None,
+            }),
+            try_index: regions,
+            reducible,
             decoder_scratch,
             mask,
             matte,
@@ -337,6 +349,7 @@ impl Bands {
         let producer_bytes = self.reader.with_dependent(|_, r| match r {
             Producer::Packed(bytes) => bytes.capacity(),
             Producer::Jpeg(jpeg) => jpeg.retained_bytes(),
+            Producer::Indexed(jpeg) => jpeg.retained_bytes(),
             Producer::Filter(f) => size_of_val(&**f) + f.retained_bytes(),
             _ => 0,
         });
@@ -347,6 +360,92 @@ impl Bands {
             .saturating_add(self.scratch.capacity())
             .saturating_add(producer_bytes)
             .saturating_add(self.mask.as_ref().map_or(0, |m| m.retained_bytes()))
+    }
+
+    pub(super) fn retarget(
+        &mut self,
+        obj: &Samples<OwnedStream>,
+        hint: Option<(u32, u32)>,
+    ) -> bool {
+        if !self.reducible {
+            return false;
+        }
+        let Some(pitch) = self.reader.with_dependent_mut(|_, r| match r {
+            Producer::Indexed(reader) => Some(reader.set_target(hint)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let plane = &mut self.layout.image;
+        plane.width = obj.width.div_ceil(pitch);
+        plane.height = obj.height.div_ceil(pitch);
+        plane.to_image = (f64::from(pitch), f64::from(pitch));
+        let metadata = self.metadata.as_mut().unwrap();
+        metadata.width = plane.width;
+        metadata.height = plane.height;
+        self.stride = plane.width as usize * (self.pixel_bits / 8);
+        self.target = hint;
+        true
+    }
+
+    pub(super) fn indexed(&self) -> bool {
+        self.reader
+            .with_dependent(|_, r| matches!(r, Producer::Indexed(_)))
+    }
+
+    pub(super) fn release_overview(&mut self) {
+        if self.indexed() {
+            self.window.data = Vec::new();
+        }
+        if let Some(mask) = &mut self.mask {
+            mask.release_overview();
+        }
+    }
+
+    fn prepare_index(
+        &mut self,
+        obj: &Samples<OwnedStream>,
+        full: bool,
+    ) -> Result<(), RequestError> {
+        if !std::mem::take(&mut self.try_index) || self.index_budget.is_none() {
+            return Ok(());
+        }
+        if self.token.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(RequestError::Cancelled);
+        }
+        let fallback = self
+            .reader
+            .with_dependent_mut(|_, r| -> Result<bool, RequestError> {
+                let Producer::Jpeg(jpeg) = std::mem::replace(r, Producer::Finished) else {
+                    unreachable!()
+                };
+                let mut overview = if full {
+                    vec![
+                        0;
+                        self.stride
+                            .checked_mul(self.layout.image.height as usize)
+                            .ok_or(RequestError::Budget)?
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let Some(index) = jpeg
+                    .into_regions(full.then_some(overview.as_mut_slice()))
+                    .map_err(RequestError::from)?
+                else {
+                    return Ok(true);
+                };
+                *r = Producer::Indexed(Box::new(index));
+                self.window.data = overview;
+                Ok(false)
+            })?;
+        if fallback {
+            self.reader = Self::producer(obj, &self.token, self.target, &|n| {
+                n <= self.producer_budget
+            })?
+            .0;
+        }
+        Ok(())
     }
 
     fn advance(
@@ -360,6 +459,9 @@ impl Bands {
             return Err(RequestError::Cancelled);
         }
 
+        if self.indexed() {
+            return Ok((true, 0, 0));
+        }
         let end_bytes = u64::from(end).saturating_mul(self.stride as u64);
         let start = u64::from(first) * self.stride as u64;
         if start < self.window.base {
@@ -457,7 +559,22 @@ impl Bands {
         let row_len = (width * self.pixel_bits).div_ceil(8);
         let mut native = vec![0; rows * row_len];
         self.reader
-            .with_dependent(|_, r| -> Result<(), RequestError> {
+            .with_dependent_mut(|_, r| -> Result<(), RequestError> {
+                if let Producer::Indexed(index) = r {
+                    if self.window.data.is_empty() {
+                        return index
+                            .read(columns.clone(), first..end, &mut native)
+                            .map_err(RequestError::from);
+                    }
+                    for (dy, dst) in native.chunks_exact_mut(row_len).enumerate() {
+                        let at = (first as usize + dy) * self.stride + skip;
+                        dst.copy_from_slice(&self.window.data[at..at + row_len]);
+                    }
+                    if end == self.layout.image.height {
+                        self.window.data = Vec::new();
+                    }
+                    return Ok(());
+                }
                 let mut direct = if matches!(r, Producer::Direct(_)) {
                     Some(
                         obj.stream
@@ -546,9 +663,11 @@ impl Bands {
         first: u32,
         end: u32,
         obj: &Samples<OwnedStream>,
+        full: bool,
     ) -> Result<Band, RequestError> {
         let combined = self.mask.is_some() && self.layout.mask.is_none();
         let (ready, mut rows, mut bytes) = if plane == Plane::Image {
+            self.prepare_index(obj, full)?;
             self.advance(first, end, obj)?
         } else {
             (true, 0, 0)
@@ -561,6 +680,7 @@ impl Bands {
         let mut ready = ready;
         if ready && (plane == Plane::Mask || combined) {
             let mask = self.mask.as_mut().ok_or(RequestError::Failed)?;
+            mask.prepare_index(obj.mask.as_deref().ok_or(RequestError::Failed)?, full)?;
             let (done, m, n) =
                 mask.advance(first, end, obj.mask.as_deref().ok_or(RequestError::Failed)?)?;
             ready = done;
@@ -579,6 +699,13 @@ impl Bands {
             let cropped = columns.start..end_col;
             band.width = cropped.len();
             band.data = Some(self.read_samples(plane, &cropped, first, end, obj)?);
+            if plane == Plane::Image && self.indexed() {
+                band.rows += end - first;
+            }
+            if (plane == Plane::Mask || combined) && self.mask.as_ref().is_some_and(|m| m.indexed())
+            {
+                band.rows += end - first;
+            }
         }
         Ok(band)
     }
@@ -622,6 +749,7 @@ impl Bands {
         self.reader.with_dependent(|_, r| match r {
             Producer::Direct(len) => *len,
             Producer::Packed(bytes) => bytes.len() as u64,
+            Producer::Indexed(_) => u64::from(self.layout.image.height) * self.stride as u64,
             _ => self.bytes,
         })
     }
@@ -654,15 +782,26 @@ impl Bands {
             } else {
                 b.window.base.div_ceil(b.stride as u64)
             };
+            let index = if fresh || b.try_index {
+                b.index_budget
+            } else {
+                b.indexed().then_some(0)
+            };
             NativeLayout {
+                index,
+                plane: (b.layout.image.width, b.layout.image.height),
                 bits: b.pixel_bits,
                 channels: b.pixel_bits / usize::from(b.bits) + usize::from(b.keyed),
                 converted: b.sample_format.channels(),
-                buffers: b.band_buffers(),
+                buffers: if index == Some(0) {
+                    0
+                } else {
+                    b.band_buffers()
+                },
                 finished: finished && !fresh,
                 rewind_before,
                 producer_budget: b.producer_budget,
-                rows: self.request_rows(plane),
+                rows: b.band_rows(),
             }
         };
         match (plane, &self.mask) {
@@ -674,23 +813,34 @@ impl Bands {
         }
     }
 
-    pub(super) fn request_rows(&self, plane: Plane) -> usize {
-        match (&self.mask, plane) {
-            (Some(mask), Plane::Mask) => mask.band_rows(),
-            (Some(mask), Plane::Image) if self.layout.mask.is_none() => {
-                self.band_rows().min(mask.band_rows())
+    pub(super) fn request_rows(&self, plane: Plane, columns: usize) -> usize {
+        let rows = |b: &Self| {
+            if b.indexed() {
+                band_rows(columns * (b.pixel_bits / 8))
+            } else {
+                b.band_rows()
             }
-            _ => self.band_rows(),
+        };
+        match (&self.mask, plane) {
+            (Some(mask), Plane::Mask) => rows(mask),
+            (Some(mask), Plane::Image) if self.layout.mask.is_none() => rows(self).min(rows(mask)),
+            _ => rows(self),
         }
     }
 
     fn band_rows(&self) -> usize {
-        (BAND_BYTES / self.stride).clamp(1, 64)
+        band_rows(self.stride)
     }
+}
+
+fn band_rows(stride: usize) -> usize {
+    (BAND_BYTES / stride).clamp(1, 64)
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct NativeLayout {
+    index: Option<usize>,
+    plane: (u32, u32),
     bits: usize,
     channels: usize,
     converted: usize,
@@ -715,11 +865,26 @@ impl NativeLayout {
     pub(super) fn bytes(self, mapped: [u32; 4]) -> usize {
         let align = 8 >> self.bits.trailing_zeros().min(3);
         let columns = mapped[2] as usize - (mapped[0] as usize / align * align);
-        let rows = self.rows.min((mapped[3] - mapped[1]) as usize);
         let row = columns.saturating_mul(self.bits).div_ceil(8);
-        rows.saturating_mul(
+        let rows = if self.index.is_some() {
+            band_rows(row)
+        } else {
+            self.rows
+        };
+        let rows = rows.min((mapped[3] - mapped[1]) as usize);
+        let indexed = self.index.map_or(0, |build| {
+            // Two MCU stripes, their horizontal halo and the converter's packed rows.
+            let stripes = (columns + 32).saturating_mul(4 * (2 * 16 + 1) * size_of::<i16>());
+            let overview = if build != 0 && mapped == [0, 0, self.plane.0, self.plane.1] {
+                row.saturating_mul(self.plane.1 as usize)
+            } else {
+                0
+            };
+            stripes.saturating_add(build).saturating_add(overview)
+        });
+        indexed.saturating_add(rows.saturating_mul(
             row.saturating_add(columns.saturating_mul(self.channels + self.converted)),
-        )
+        ))
     }
 }
 

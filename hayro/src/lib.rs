@@ -393,7 +393,7 @@ pub fn render_into<'a>(
                 Look::Generated(appearance) => appearance.replay(device, transform),
                 Look::Stream { stream, placement } => draw_appearance_stream(
                     stream,
-                    placement.bbox(),
+                    placement.bbox().map(f64::from),
                     Affine::new(placement.matrix().map(f64::from)),
                     Affine::new(placement.transform().map(f64::from)),
                     page.resources(),

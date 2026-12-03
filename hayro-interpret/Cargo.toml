@@ -23,6 +23,8 @@ bitflags = { workspace = true }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]
+jpeg-encoder = "0.7"
+miniz_oxide = { workspace = true }
 image = { workspace = true, features = ["png"] }
 
 [features]

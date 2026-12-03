@@ -235,7 +235,7 @@ pub(crate) enum Id<'a> {
 }
 
 pub(crate) enum Annots<'a> {
-    Object(ObjRef, Objects<'a>),
+    Object(ObjRef),
     Written(Array<'a>),
 }
 
@@ -251,14 +251,6 @@ enum Named<'a> {
 }
 
 impl<'a> Objects<'a> {
-    pub(crate) fn annots(&self, page: &Dict<'a>) -> Option<Annots<'a>> {
-        match page.get_raw::<Object<'a>>(b"Annots")? {
-            MaybeRef::Ref(r) => Some(Annots::Object(r, self.clone())),
-            MaybeRef::NotRef(Object::Array(a)) => Some(Annots::Written(a)),
-            MaybeRef::NotRef(_) => None,
-        }
-    }
-
     pub(crate) fn catalog(&self) -> Option<Entries<'a>> {
         let read = self.read.as_ref()?;
         let root = read.xref.get::<Dict<'a>>(read.xref.root_id())?;
@@ -315,17 +307,28 @@ impl<'a> Objects<'a> {
 }
 
 impl<'a> Annots<'a> {
+    pub(crate) fn of(page: &Dict<'a>) -> Option<Self> {
+        match page.get_raw::<Object<'a>>(b"Annots")? {
+            MaybeRef::Ref(r) => Some(Self::Object(r)),
+            MaybeRef::NotRef(Object::Array(a)) => Some(Self::Written(a)),
+            MaybeRef::NotRef(_) => None,
+        }
+    }
+
     pub(crate) fn id(&self) -> Id<'a> {
         match self {
-            Self::Object(r, _) => Id::Object(*r),
+            Self::Object(r) => Id::Object(*r),
             Self::Written(a) => Id::Written(a.content_key()),
         }
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = Listed<'a>> + use<'a> {
+    pub(crate) fn entries(
+        &self,
+        objects: &Objects<'a>,
+    ) -> impl Iterator<Item = Listed<'a>> + use<'a> {
         let array = match self {
             Self::Written(a) => Some(a.clone()),
-            Self::Object(r, objects) => objects.read.as_ref().and_then(|read| {
+            Self::Object(r) => objects.read.as_ref().and_then(|read| {
                 match objects.found(read, Some(MaybeRef::Ref(*r))).0 {
                     Found::Object(Object::Array(a)) => Some(a),
                     _ => None,

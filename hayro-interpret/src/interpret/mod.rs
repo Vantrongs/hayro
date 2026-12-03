@@ -139,14 +139,14 @@ pub fn interpret_page_with_annotations<'a, D: Device<'a>>(
 /// Draw a placed annotation form into the current page context.
 pub fn draw_appearance_stream<'a>(
     stream: &Stream<'a>,
-    bbox: [f32; 4],
+    bbox: [f64; 4],
     matrix: Affine,
     placement: Affine,
     resources: &Resources<'a>,
     context: &mut Context<'a>,
     device: &mut impl Device<'a>,
 ) {
-    if let Some(form) = FormXObject::with_geometry(stream, bbox.map(f64::from), matrix) {
+    if let Some(form) = FormXObject::with_geometry(stream, bbox, matrix) {
         draw_placed(&form, placement, resources, context, device);
     } else {
         (context.settings.warning_sink)(InterpreterWarning::UnresolvedAnnotationAppearance);

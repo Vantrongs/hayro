@@ -439,3 +439,189 @@ fn malformed_mask_prefix_preserves_the_decoded_color_plane() {
     );
     assert!(source.layout().mask.is_none());
 }
+
+fn baseline(interval: u16, sampling: jpeg_encoder::SamplingFactor) -> Vec<u8> {
+    let pixels: Vec<_> = (0..547 * 99 * 3).map(|i| (i ^ (i / 91)) as u8).collect();
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 83);
+    encoder.set_restart_interval(interval);
+    encoder.set_sampling_factor(sampling);
+    encoder
+        .encode(&pixels, 547, 99, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg.extend_from_slice(b" \r\n\t");
+    jpeg
+}
+
+fn jpeg_request(grid: (u32, u32), window: [u32; 4]) -> ImageRequest<'static> {
+    ImageRequest {
+        plane: Plane::Image,
+        grid,
+        window,
+        cancel: None,
+    }
+}
+
+#[test]
+fn jpeg_overview_and_reverse_crops_share_the_index_across_scales() {
+    for interval in [0, 7] {
+        let data = baseline(interval, jpeg_encoder::SamplingFactor::R_4_2_0);
+        let asset = asset(
+            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            &data,
+        );
+        let mut indexed = asset.open_for_regions(Some((1, 1)), |_| true).unwrap();
+        for d in [8, 4, 2, 1, 8] {
+            let grid = (547_u32.div_ceil(d), 99_u32.div_ceil(d));
+            let (w, h) = grid;
+            let full = jpeg_request(grid, [0, 0, w, h]);
+            let expected = asset.open(Some(grid)).unwrap().request(&full).unwrap();
+            if !indexed.retarget_jpeg(Some(grid)) {
+                assert_eq!(d, 8);
+                assert_eq!(indexed.request(&full).unwrap().data, expected.data);
+                assert!(indexed.retarget_jpeg(Some(grid)));
+            }
+            assert_eq!(indexed.layout().image.to_image, (d as f64, d as f64));
+            for (x, y) in [
+                (w - 7, h - 5),
+                (0, 0),
+                (w - 7, 0),
+                (0, h - 5),
+                (w / 2, h / 2),
+            ] {
+                let region = indexed
+                    .request(&jpeg_request(grid, [x, y, x + 7, y + 5]))
+                    .unwrap();
+                assert_eq!(region.rows_decoded, 5);
+                let reference: Vec<_> = expected
+                    .data
+                    .chunks_exact(w as usize * 3)
+                    .skip(y as usize)
+                    .take(5)
+                    .flat_map(|row| &row[x as usize * 3..(x + 7) as usize * 3])
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    region.data, reference,
+                    "interval {interval}, scale 1/{d}, crop {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_crop_validates_entropy_and_container_extent() {
+    let jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let rst = jpeg
+        .windows(2)
+        .rposition(|b| b[0] == 255 && (208..=215).contains(&b[1]))
+        .unwrap();
+    let previous = jpeg[..rst]
+        .windows(2)
+        .rposition(|b| b[0] == 255 && (208..=215).contains(&b[1]))
+        .unwrap();
+    let mut corrupt = jpeg.clone();
+    corrupt.drain(previous + 2..rst);
+    let mut junk = jpeg.clone();
+    junk.push(b'X');
+    for data in [corrupt, junk] {
+        let asset = asset(
+            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            &data,
+        );
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        for window in [[0, 0, 1, 1], [0, 0, 547, 99]] {
+            assert!(matches!(
+                source.request(&jpeg_request((547, 99), window)),
+                Err(hayro_interpret::RequestError::Failed)
+            ));
+        }
+    }
+}
+
+#[test]
+fn unsupported_index_keeps_sequential_samples() {
+    let wide = baseline(0, jpeg_encoder::SamplingFactor::F_4_1);
+    for (jpeg, w, h) in [
+        (wide.as_slice(), 547, 99),
+        (
+            include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg").as_slice(),
+            65,
+            67,
+        ),
+    ] {
+        let asset = asset(
+            &format!("/Width {w} /Height {h} /CS /DeviceRGB /BPC 8 /Filter /DCTDecode"),
+            jpeg,
+        );
+        let mut indexed = asset.open_for_regions(None, |_| true).unwrap();
+        let mut sequential = asset.open(None).unwrap();
+        for y in [h - 7, 0] {
+            let req = jpeg_request((w, h), [3, y, w, y + 7]);
+            assert_eq!(
+                indexed.request(&req).unwrap().data,
+                sequential.request(&req).unwrap().data
+            );
+            assert!(!indexed.retarget_jpeg(None));
+        }
+    }
+}
+
+#[test]
+fn jpeg_crop_workspace_and_checkpoint_cover_their_allocations() {
+    for interval in [0, 7] {
+        let data = baseline(interval, jpeg_encoder::SamplingFactor::R_4_2_0);
+        let asset = asset(
+            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            &data,
+        );
+        let (source, held) = allocations::measure(|| {
+            let mut source = asset.open_for_regions(None, |_| true).unwrap();
+            let req = jpeg_request((547, 99), [530, 90, 540, 95]);
+            assert_eq!(source.request(&req).unwrap().data.len(), 10 * 5 * 3);
+            source
+        });
+        assert!(
+            source.checkpoint_bytes() >= held.held,
+            "accounted {}, retained {held:?}",
+            source.checkpoint_bytes()
+        );
+        let mut source = source;
+        let req = jpeg_request((547, 99), [5, 3, 15, 8]);
+        let bound = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
+        let (region, measured) = allocations::measure(|| source.request(&req).unwrap());
+        assert_eq!(region.data.len(), 150);
+        assert!(
+            measured.peak <= bound,
+            "scratch {bound}, actual {measured:?}"
+        );
+    }
+}
+
+#[test]
+fn cancelled_index_build_and_retargeted_crop_can_be_retried() {
+    use std::sync::atomic::Ordering;
+    let data = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = asset(
+        "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        &data,
+    );
+    let mut source = asset.open_for_regions(Some((1, 1)), |_| true).unwrap();
+    let token = source.cancel_token().unwrap();
+    for (grid, w) in [((69, 13), [4, 3, 8, 7]), ((547, 99), [500, 90, 520, 99])] {
+        let req = jpeg_request(grid, w);
+        let cold = source.request_scratch(req.plane, grid).unwrap()(w);
+        token.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            source.request(&req),
+            Err(hayro_interpret::RequestError::Cancelled)
+        ));
+        assert!(source.request_scratch(req.plane, grid).unwrap()(w) >= cold);
+        token.store(false, Ordering::Relaxed);
+        let region = source.request(&req).unwrap();
+        let sequential = asset.open(Some(grid)).unwrap().request(&req).unwrap();
+        assert_eq!(region.data, sequential.data);
+        assert!(source.retarget_jpeg(None));
+    }
+}

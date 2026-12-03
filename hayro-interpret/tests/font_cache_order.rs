@@ -191,3 +191,37 @@ fn a_colour_space_is_read_alike_whatever_page_came_before() {
     assert_eq!(drawn[0], drawn[1]);
     assert_ne!(drawn[0], [[128, 128, 128, 255]]);
 }
+
+#[cfg(feature = "embed-fonts")]
+#[test]
+fn compressed_and_raw_programs_retain_the_same_storage() {
+    #[path = "../../hayro-syntax/tests/common/allocations.rs"]
+    mod allocations;
+    use hayro_font::{FontCache, StandardFont};
+    use hayro_syntax::object::{ObjectIdentifier, Stream};
+
+    let (data, _) = StandardFont::Helvetica.get_font_data();
+    let raw = data.as_ref().as_ref();
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+    let held = |filter, bytes| {
+        let pdf = Pdf::new(common::one_page(32,"/Resources << /Font << /F 4 0 R >> >>",vec![
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Example /FontDescriptor << /FontFile3 5 0 R >> >>".to_vec(),
+            common::stream(filter,bytes),
+        ])).unwrap();
+        let dict = pdf.xref().get(ObjectIdentifier::new(4, 0)).unwrap();
+        let stream = pdf
+            .xref()
+            .get::<Stream<'_>>(ObjectIdentifier::new(5, 0))
+            .unwrap();
+        assert_eq!(stream.decoded_data().unwrap().as_ref(), raw);
+        let settings = InterpreterSettings::default();
+        let cache = FontCache::new();
+        let (_, cost) = allocations::measure(|| {
+            cache
+                .font(&dict, &settings.font_resolver, &settings.cmap_resolver)
+                .unwrap()
+        });
+        cost.held
+    };
+    assert_eq!(held("/Filter /FlateDecode", &compressed), held("", raw));
+}

@@ -6,6 +6,7 @@ use crate::object::stream::{
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
+use core::ops::Range;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::colorspace::ColorSpace::CMYK;
@@ -83,7 +84,9 @@ pub struct JpegRows<'a> {
     workspace: usize,
     incomplete_single_scan: bool,
     finished: bool,
-    eoi: Option<usize>,
+    strict: bool,
+    extent: usize,
+    baseline: bool,
     owned_input_bytes: usize,
 }
 
@@ -201,7 +204,8 @@ impl<'a> JpegRows<'a> {
             bytes[sof + 7..sof + 9].copy_from_slice(&(image_params.width as u16).to_be_bytes());
         }
         // Suspension preserves short rows in truncated single-scan images.
-        let eoi = strict.then(|| pdf_jpeg_bytes(&data).len());
+        let extent = pdf_jpeg_bytes(&data).len();
+        let baseline = data[sof + 1] == 0xc0;
         let incomplete_single_scan = !strict
             && !data.ends_with(&[0xff, 0xd9])
             && matches!(data[sof + 1], 0xc0 | 0xc1)
@@ -258,14 +262,7 @@ impl<'a> JpegRows<'a> {
         }
 
         let (width, height) = decoder.dimensions().ok_or(invalid)?;
-        let scale = target.and_then(|(w, h)| {
-            [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
-                .into_iter()
-                .find(|scale| {
-                    width.div_ceil(scale.denominator()) >= w as usize
-                        && height.div_ceil(scale.denominator()) >= h as usize
-                })
-        });
+        let scale = scale_for((width, height), target);
         decoder.set_options(
             options
                 .jpeg_set_scale(scale)
@@ -285,7 +282,9 @@ impl<'a> JpegRows<'a> {
             workspace: header_bytes,
             incomplete_single_scan,
             finished: false,
-            eoi,
+            strict,
+            extent,
+            baseline,
             owned_input_bytes,
         })
     }
@@ -305,6 +304,71 @@ impl<'a> JpegRows<'a> {
             return Err(DecodeFailure::Budget);
         }
         Ok(self)
+    }
+
+    /// Build a validated index, optionally decoding the full current scale in the same pass.
+    pub fn into_regions(
+        self,
+        overview: Option<&mut [u8]>,
+    ) -> Result<Option<JpegRegions<'a>>, DecodeFailure> {
+        let scale = self
+            .decoder
+            .options()
+            .jpeg_get_scale()
+            .unwrap_or(JpegScale::Full);
+        let retained = self.owned_input_bytes + self.decoder.metadata_bytes();
+        let colorspace = self.colorspace;
+        let indexed = match overview {
+            Some(out) => {
+                let size = self
+                    .decoder
+                    .scaled_output_buffer_size(scale)
+                    .ok_or(DecodeFailure::ImageDecode)?;
+                let result = self
+                    .decoder
+                    .into_indexed_with_scaled_output(scale, out)
+                    .map_err(decode_failure)?;
+                if result.is_some() {
+                    transform(colorspace, &mut out[..size]);
+                }
+                result
+            }
+            None => self.decoder.into_indexed().map_err(decode_failure)?,
+        };
+        let Some(decoder) = indexed else {
+            return Ok(None);
+        };
+        if decoder.eoi_offset() != self.extent {
+            return Err(DecodeFailure::ImageDecode);
+        }
+        Ok(Some(JpegRegions {
+            decoder,
+            retained,
+            scale,
+        }))
+    }
+
+    /// Upper bound for the entropy index while it is being built.
+    pub fn index_scratch(&self) -> Option<usize> {
+        if !self.baseline {
+            return None;
+        }
+        let (w, h) = self.coded_dimensions();
+        let columns = (w as usize).div_ceil(8);
+        let rows = (h as usize).div_ceil(8);
+        // A restart needs a marker and entropy, and can occur at most once per MCU.
+        let restarts = (self.extent / 3 + 1)
+            .min(columns * rows)
+            .next_power_of_two()
+            .max(4);
+        let sparse = (rows * columns.div_ceil(32) * 128).min(2 << 20);
+        Some(
+            sparse.max(restarts.saturating_mul(if self.extent > u32::MAX as usize {
+                size_of::<usize>()
+            } else {
+                4
+            })),
+        )
     }
 
     /// Bytes reserved for the decoder workspace and owned compressed input.
@@ -341,7 +405,7 @@ impl<'a> JpegRows<'a> {
 
     fn decode_whole(mut self) -> Option<FilterResult<'static>> {
         let mut data = self.decoder.decode().ok()?;
-        if self.eoi.is_some() && self.eoi != self.decoder.eoi_offset() {
+        if self.strict && Some(self.extent) != self.decoder.eoi_offset() {
             return None;
         }
         transform(self.colorspace, &mut data);
@@ -375,7 +439,7 @@ impl<'a> JpegRows<'a> {
             return Err(DecodeFailure::ImageDecode);
         }
         drop(session);
-        if finished && self.eoi.is_some() && self.eoi != self.decoder.eoi_offset() {
+        if finished && self.strict && Some(self.extent) != self.decoder.eoi_offset() {
             return Err(DecodeFailure::ImageDecode);
         }
         self.finished = finished;
@@ -414,6 +478,54 @@ impl<'a> JpegRows<'a> {
             data: Cow::Owned(decoded),
             image_data: Some(self.metadata()),
         }
+    }
+}
+
+/// Random access to the samples of a strictly validated baseline JPEG.
+pub struct JpegRegions<'a> {
+    decoder: zune_jpeg::IndexedJpeg<ZCursor<Cow<'a, [u8]>>>,
+    retained: usize,
+    scale: JpegScale,
+}
+
+impl JpegRegions<'_> {
+    /// Storage allowance for the decoder, owned source and actual index allocation.
+    pub fn retained_bytes(&self) -> usize {
+        // The decoder keeps a boxed first-scan header and component descriptors alongside its inline tables.
+        self.retained
+            .saturating_add(2 * size_of::<Self>())
+            .saturating_add(self.decoder.index_bytes())
+    }
+
+    /// Select the coarsest supported output covering the hint and return its sample pitch.
+    pub fn set_target(&mut self, target: Option<(u32, u32)>) -> u32 {
+        self.scale =
+            scale_for(self.decoder.dimensions(JpegScale::Full), target).unwrap_or(JpegScale::Full);
+        self.scale.denominator() as u32
+    }
+
+    /// Read a rectangle in scaled sample coordinates after the PDF color transform.
+    pub fn read(
+        &mut self,
+        columns: Range<u32>,
+        rows: Range<u32>,
+        out: &mut [u8],
+    ) -> Result<(), DecodeFailure> {
+        let len = columns
+            .len()
+            .checked_mul(rows.len())
+            .and_then(|n| n.checked_mul(self.decoder.output_colorspace().num_components()))
+            .ok_or(DecodeFailure::ImageDecode)?;
+        self.decoder
+            .decode_region_into(
+                self.scale,
+                columns.start as usize..columns.end as usize,
+                rows.start as usize..rows.end as usize,
+                out,
+            )
+            .map_err(decode_failure)?;
+        transform(self.decoder.output_colorspace(), &mut out[..len]);
+        Ok(())
     }
 }
 
@@ -488,4 +600,15 @@ pub(crate) fn pdf_jpeg_bytes(data: &[u8]) -> &[u8] {
         .rposition(|b| !crate::trivia::is_white_space_character(*b))
         .map_or(0, |i| i + 1);
     &data[..end]
+}
+
+fn scale_for((width, height): (usize, usize), target: Option<(u32, u32)>) -> Option<JpegScale> {
+    target.and_then(|(w, h)| {
+        [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half]
+            .into_iter()
+            .find(|scale| {
+                width.div_ceil(scale.denominator()) >= w as usize
+                    && height.div_ceil(scale.denominator()) >= h as usize
+            })
+    })
 }

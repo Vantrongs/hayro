@@ -15,6 +15,9 @@ fn stream(dict: &str, bytes: &str) -> String {
 
 #[path = "../../hayro-annotations/tests/common/mod.rs"]
 mod common;
+#[path = "../../hayro-interpret/tests/common/fixtures.rs"]
+#[allow(dead_code)]
+mod fixtures;
 use common::document;
 
 fn raster(pdf: &Pdf, settings: &InterpreterSettings) -> Pixmap {
@@ -148,4 +151,42 @@ fn translucent_bordered_square() {
         false,
         BlendMode::Normal,
     );
+}
+
+#[test]
+fn navigating_pages_releases_the_previous_generated_appearance() {
+    use std::rc::Rc;
+
+    let mut objects = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), Vec::new()];
+    let mut kids = String::new();
+    for i in 0..24 {
+        let id = objects.len() + 1;
+        write!(kids, "{id} 0 R ").unwrap();
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 128 96] /Annots [{} 0 R] >>",
+                id + 1
+            )
+            .into_bytes(),
+        );
+        objects
+            .push(format!("<< /Subtype /Square /Rect [{i} 15 90 80] /IC [0 1 0] >>").into_bytes());
+    }
+    objects[1] = format!("<< /Type /Pages /Count 24 /Kids [{kids}] >>").into_bytes();
+    let pdf = Pdf::new(fixtures::file(&objects, "")).unwrap();
+    let cache = Appearances::new(pdf.xref(), InterpreterSettings::default().font_resolver);
+    let mut previous = None;
+    for page in pdf.pages().iter() {
+        let seen = cache.page(page, AnnotationSelection::View, &View::of(page));
+        assert!(Rc::ptr_eq(
+            &seen,
+            &cache.page(page, AnnotationSelection::View, &View::of(page))
+        ));
+        let Look::Generated(a) = seen[0].look() else {
+            panic!()
+        };
+        if let Some(old) = previous.replace(Rc::downgrade(a)) {
+            assert!(old.upgrade().is_none());
+        }
+    }
 }

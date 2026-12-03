@@ -78,6 +78,24 @@ impl ImageAsset {
         hint: Option<(u32, u32)>,
         fits: impl Fn(usize) -> bool,
     ) -> Result<ImageSource, RequestError> {
+        self.open_source(hint, fits, false)
+    }
+
+    /// Opens a source for repeated crops, indexing supported JPEGs on their first request.
+    pub fn open_for_regions(
+        &self,
+        hint: Option<(u32, u32)>,
+        fits: impl Fn(usize) -> bool,
+    ) -> Result<ImageSource, RequestError> {
+        self.open_source(hint, fits, true)
+    }
+
+    fn open_source(
+        &self,
+        hint: Option<(u32, u32)>,
+        fits: impl Fn(usize) -> bool,
+        regions: bool,
+    ) -> Result<ImageSource, RequestError> {
         let obj = &self.0.samples;
         let token = Arc::default();
         let fax_bytes = |s: &Samples<OwnedStream>| {
@@ -91,7 +109,7 @@ impl ImageAsset {
             return Err(RequestError::Budget);
         }
         let band_budget = std::cell::Cell::new(0);
-        match Bands::new(self, &token, hint, &|bytes| {
+        match Bands::new(self, &token, hint, regions, &|bytes| {
             record_approved(&band_budget, bytes, fits(bytes))
         }) {
             Ok(bands) => {
@@ -100,6 +118,7 @@ impl ImageAsset {
                     layout: bands.layout,
                     bands: Some(bands),
                     band_budget: band_budget.get(),
+                    regions,
                     hint,
                     retry_scratch: None,
                     token: Some(token),
@@ -150,6 +169,7 @@ impl ImageAsset {
             asset: self.clone(),
             bands: None,
             band_budget: 0,
+            regions,
             hint,
             retry_scratch: None,
             token: None,
@@ -368,6 +388,7 @@ pub struct ImageSource {
     asset: ImageAsset,
     bands: Option<Bands>,
     band_budget: usize,
+    regions: bool,
     hint: Option<(u32, u32)>,
     retry_scratch: Option<Box<[[Option<bands::NativeLayout>; 2]; 2]>>,
     token: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -393,6 +414,19 @@ impl ImageSource {
     /// Bytes retained in decoder checkpoints.
     pub fn checkpoint_bytes(&self) -> usize {
         self.bands.as_ref().map_or(0, Bands::retained_bytes)
+    }
+
+    /// Reuse a validated JPEG index at a new target size, returning false if unavailable.
+    pub fn retarget_jpeg(&mut self, hint: Option<(u32, u32)>) -> bool {
+        let Some(bands) = &mut self.bands else {
+            return false;
+        };
+        if !bands.retarget(&self.asset.0.samples, hint) {
+            return false;
+        }
+        self.layout = bands.layout;
+        self.hint = hint;
+        true
     }
 
     /// Sizes a request window from its decoder layout and resampling grid.
@@ -485,9 +519,13 @@ impl ImageSource {
             let rows = area.rows();
             let columns = area.columns();
             let c = plane.format.channels();
+            let full = columns == (0..plane.width) && rows == (0..plane.height);
             let mut y = rows.start;
             while y < rows.end {
                 if request.cancel.is_some_and(|f| f()) {
+                    if let Some(bands) = &mut self.bands {
+                        bands.release_overview();
+                    }
                     return Err(RequestError::Cancelled);
                 }
                 if self.bands.is_none() {
@@ -495,16 +533,21 @@ impl ImageSource {
                         &self.asset,
                         self.token.as_ref().ok_or(RequestError::Failed)?,
                         self.hint,
+                        self.regions,
                         &|bytes| bytes <= self.band_budget,
                     )?);
                 }
                 let bands = self.bands.as_mut().ok_or(RequestError::Failed)?;
                 let end = y
-                    .saturating_add(bands.request_rows(request.plane) as u32)
+                    .saturating_add(bands.request_rows(request.plane, columns.len()) as u32)
                     .min(rows.end);
-                let band = match bands.read_band(request.plane, &columns, y, end, obj) {
+                let band = match bands.read_band(request.plane, &columns, y, end, obj, full) {
                     Ok(result) => result,
                     Err(error) => {
+                        if bands.indexed() && self.layout.mask.is_none() && obj.mask.is_none() {
+                            bands.release_overview();
+                            return Err(error);
+                        }
                         self.retry_scratch = Some(Box::new(
                             [Plane::Image, Plane::Mask]
                                 .map(|plane| bands.scratch_layout(plane, true)),

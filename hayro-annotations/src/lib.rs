@@ -262,18 +262,19 @@ pub struct Appearances<'a> {
     xref: &'a XRef,
     visibility_loss: hayro_syntax::lost::Lost,
     visibility: RefCell<OcgState>,
-    objects: Objects<'a>,
     fonts: Fonts,
     fields: RefCell<Known<'a>>,
 }
 
 #[derive(Default)]
 struct Known<'a> {
+    current: Option<(Id<'a>, ViewKey)>,
+    objects: Objects<'a>,
     form: Option<Observed<Option<Entries<'a>>>>,
     plans: Kept<(Id<'a>, AnnotationSelection), Option<Rc<Plan<'a>>>>,
-    generated: Kept<(Id<'a>, ViewKey), Option<Rc<Annotation<'a>>>>,
-    lists: Kept<(Id<'a>, AnnotationSelection), Plans<'a>>,
-    pages: Kept<(Id<'a>, AnnotationSelection, ViewKey), Rc<[Drawn<'a>]>>,
+    generated: Kept<Id<'a>, Option<Rc<Annotation<'a>>>>,
+    lists: Kept<AnnotationSelection, Plans<'a>>,
+    pages: Kept<AnnotationSelection, Rc<[Drawn<'a>]>>,
     states: Kept<(Location<'a>, Source<'a>), State<'a>>,
     fields: hash::Map<Location<'a>, Option<Field<'a>>>,
     shaped: Kept<TextKey<'a>, Result<Rc<Shaped>, Unsupported>>,
@@ -354,9 +355,11 @@ impl<'a> Appearances<'a> {
             xref,
             visibility_loss,
             visibility: RefCell::new(visibility),
-            objects: Objects::new(xref),
             fonts: Fonts::new(font_resolver),
-            fields: RefCell::default(),
+            fields: RefCell::new(Known {
+                objects: Objects::new(xref),
+                ..Known::default()
+            }),
         }
     }
 
@@ -365,7 +368,9 @@ impl<'a> Appearances<'a> {
         known
             .unwrap_or_else(|| {
                 let made = Observed::read(self.xref, || {
-                    self.objects
+                    self.fields
+                        .borrow()
+                        .objects
                         .catalog()
                         .and_then(|root| root.dict(b"AcroForm"))
                 });
@@ -383,22 +388,35 @@ impl<'a> Appearances<'a> {
         view: &View,
     ) -> Rc<[Drawn<'a>]> {
         self.xref.note(self.visibility_loss);
-        let Some(annots) = self.objects.annots(page.raw()) else {
+        let Some(annots) = Annots::of(page.raw()) else {
             return Rc::from([]);
         };
+        let key = (annots.id(), view.key());
+        let mut known = self.fields.borrow_mut();
+        if let Some((array, view)) = known.current.replace(key) {
+            if array != key.0 {
+                *known = Known {
+                    current: Some(key),
+                    objects: Objects::new(self.xref),
+                    ..Known::default()
+                };
+            } else if view != key.1 {
+                known.generated.clear();
+                known.pages.clear();
+            }
+        }
+        drop(known);
         let View { visible, unit } = *view;
-        let view = view.key();
-        let array = annots.id();
         self.once(
             |k| &mut k.pages,
-            Some((array, selection, view)),
+            Some(selection),
             || {
                 let plans = self.once(
                     |k| &mut k.lists,
-                    Some((array, selection)),
+                    Some(selection),
                     || self.plans(&annots, selection).into(),
                 );
-                self.drawn(&plans, visible, unit, view).into()
+                self.drawn(&plans, visible, unit).into()
             },
         )
     }
@@ -408,8 +426,8 @@ impl<'a> Appearances<'a> {
         annots: &Annots<'a>,
         selection: AnnotationSelection,
     ) -> Vec<(usize, Rc<Plan<'a>>)> {
-        annots
-            .entries()
+        let entries = annots.entries(&self.fields.borrow().objects);
+        entries
             .filter_map(|listed| {
                 let plan = self.once(
                     |k| &mut k.plans,
@@ -422,7 +440,7 @@ impl<'a> Appearances<'a> {
     }
 
     fn plan(&self, listed: &Listed<'a>, selection: AnnotationSelection) -> Option<Rc<Plan<'a>>> {
-        let annot = self.objects.annotation(listed)?;
+        let annot = self.fields.borrow().objects.annotation(listed)?;
         let subtype = annot.name(SUBTYPE);
         let fixed = |look, placed| {
             let annotation = Rc::new(Annotation {
@@ -460,7 +478,6 @@ impl<'a> Appearances<'a> {
         plans: &[(usize, Rc<Plan<'a>>)],
         visible: kurbo::Rect,
         unit: f64,
-        view: ViewKey,
     ) -> Vec<Drawn<'a>> {
         // What the page shows, grown by how far a stroke paints beyond it.
         let region = Out::new(visible, unit).region();
@@ -476,7 +493,7 @@ impl<'a> Appearances<'a> {
                     }
                     Plan::Generate { id, .. } => self.once(
                         |k| &mut k.generated,
-                        Some((*id, view)),
+                        Some(*id),
                         || self.generated(plan, visible, unit),
                     )?,
                 };

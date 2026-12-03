@@ -5,7 +5,7 @@ use crate::crypto::{DecryptionTarget, Decryptor};
 use crate::evidence::{Admission, ReadIssue};
 pub use crate::filter::Filter;
 #[cfg(feature = "images")]
-pub use crate::filter::dct::JpegRows;
+pub use crate::filter::dct::{JpegRegions, JpegRows};
 pub use crate::filter::forward::DecodedReader;
 use crate::filter::forward::FlateMode;
 use crate::object::Name;
