@@ -131,3 +131,4 @@ pdf-writer = { git = "https://github.com/Vantrongs/pdf-writer", rev = "85b22f3cf
 zune-core = { git = "https://github.com/Vantrongs/zune-image", rev = "9a732d3bac1e02cf40c6ab248672917f63b9aab4" }
 vello_cpu = { git = "https://github.com/Vantrongs/vello", rev = "3414d1724e5568b3b04284a07e23edbde543db37" }
 vello_common = { git = "https://github.com/Vantrongs/vello", rev = "3414d1724e5568b3b04284a07e23edbde543db37" }
+jpeg-encoder = { git = "https://github.com/Vantrongs/jpeg-encoder", rev = "41b2351d7ee6046a378e45b7ca2083300f37bf2d" }
