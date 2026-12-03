@@ -157,7 +157,7 @@ pub(crate) fn verified_frame<'a>(
     };
     let mut candidate = Vec::new();
     let mut corrections = Vec::<(usize, u8)>::new();
-    let correction_bytes = core::cell::Cell::new(0usize);
+    let correction_bytes = core::cell::Cell::new(0_usize);
     let append = |buffer: &mut Vec<u8>, bytes: &[u8]| {
         super::super::reserve_with_budget(buffer, bytes.len(), |n| {
             fits(n.saturating_add(correction_bytes.get()))

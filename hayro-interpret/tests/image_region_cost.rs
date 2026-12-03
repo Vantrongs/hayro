@@ -180,6 +180,7 @@ fn whole_codecs_check_working_planes_before_allocation() {
 
 #[test]
 fn request_scratch_covers_filter_and_keyed_conversion_allocations() {
+    static MASKED_PIXELS: [u8; 32768] = [0x12; 32768];
     for (dict, data, grid, window) in [
         (
             "/Width 8192 /Height 32 /BPC 8 /Filter /FlateDecode /DecodeParms << /Columns 8192 /Predictor 12 >>",
@@ -189,7 +190,7 @@ fn request_scratch_covers_filter_and_keyed_conversion_allocations() {
         ),
         (
             "/Width 65536 /Height 1 /BPC 4 /Mask [0 0]",
-            &[0x12; 32768],
+            MASKED_PIXELS.as_slice(),
             (1, 1),
             [0, 0, 1, 1],
         ),
@@ -207,7 +208,7 @@ fn request_scratch_covers_filter_and_keyed_conversion_allocations() {
                         cancel: None,
                     })
                     .unwrap(),
-            )
+            );
         });
         assert!(used.peak <= scratch, "{dict}: {used:?} > {scratch}");
         assert!(

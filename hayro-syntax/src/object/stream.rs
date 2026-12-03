@@ -1607,7 +1607,7 @@ mod tests {
                 .unwrap();
             match selected {
                 Some(expected) => {
-                    assert_eq!(stream.crypt_filter().unwrap().as_deref(), Some(expected))
+                    assert_eq!(stream.crypt_filter().unwrap().as_deref(), Some(expected));
                 }
                 None => assert!(matches!(
                     stream.crypt_filter(),

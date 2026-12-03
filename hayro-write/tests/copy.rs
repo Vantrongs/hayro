@@ -117,7 +117,7 @@ fn completed_chunks_arrive_before_later_references_are_allocated() {
     assert_eq!(result.root_refs[1].unwrap(), expected.root_refs[1].unwrap());
     assert!(submissions[0] < *submissions.last().unwrap());
 
-    for stop in 0..submissions.len() {
+    for (stop, &allocated) in submissions.iter().enumerate() {
         next.set(1);
         let mut calls = 0;
         let error = extract_to(
@@ -137,8 +137,29 @@ fn completed_chunks_arrive_before_later_references_are_allocated() {
         .unwrap_err();
         assert!(matches!(error, ExtractToError::Sink(e) if e.to_string() == "sink full"));
         assert_eq!(calls, stop + 1);
-        assert_eq!(next.get(), submissions[stop]);
+        assert_eq!(next.get(), allocated);
     }
+}
+
+#[test]
+fn sink_reads_are_outside_extraction_loss_accounting() {
+    let source = graph(14, |_| b"<< /Broken >".to_vec());
+    let broken = ObjRef::new(14, 0).into();
+    let mut next = Ref::new(1);
+    let (result, lost) = source.xref().watch(|| {
+        hayro_write::extract_to(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[ExtractionQuery::new_page(0)],
+            &mut |_| {
+                assert!(source.xref().get::<Object<'_>>(broken).is_none());
+                Ok(())
+            },
+        )
+    });
+    assert!(result.unwrap().root_refs[0].is_ok());
+    assert_eq!(lost, Some(broken));
 }
 
 #[test]

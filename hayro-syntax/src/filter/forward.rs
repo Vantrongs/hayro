@@ -857,7 +857,7 @@ impl Zlib {
                 self.block_boundary = self
                     .state
                     .block_boundary_state()
-                    .is_some_and(|s| s.num_bits == 0)
+                    .is_some_and(|s| s.num_bits == 0);
             }
             TINFLStatus::NeedsMoreInput if used != 0 => (),
             TINFLStatus::HasMoreOutput if made != 0 => (),

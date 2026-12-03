@@ -1080,7 +1080,7 @@ dependencies = [
 [[package]]
 name = "pdf-writer"
 version = "0.15.0"
-source = "git+https://github.com/Vantrongs/pdf-writer?rev=0a6e714edf4878d993e1556c4a1d9be8af7c1627#0a6e714edf4878d993e1556c4a1d9be8af7c1627"
+source = "git+https://github.com/Vantrongs/pdf-writer?rev=85b22f3cf31f945fcc471b8c4d051c4be165a578#85b22f3cf31f945fcc471b8c4d051c4be165a578"
 dependencies = [
  "bitflags",
  "itoa",
