@@ -417,6 +417,8 @@ fn whole_image_decode_uses_the_admitted_prefix() {
             .unwrap()
     });
     assert!(!source.is_streamed());
+    assert!(!source.is_region_indexed(Plane::Image));
+    assert!(!source.has_pending_overview(Plane::Image));
     assert!(used.peak <= limit, "{used:?}");
     assert!(used.allocated <= 8 * limit, "{used:?}");
 }
@@ -571,11 +573,16 @@ fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
     let scratch = |s: &hayro_interpret::ImageSource| {
         s.request_scratch(Plane::Image, (1, 1)).unwrap()([0, 0, 1, 1])
     };
+    assert!(unrestricted.is_region_indexed(Plane::Image));
+    assert!(!unrestricted.has_pending_overview(Plane::Image));
     assert!(scratch(&unrestricted) < 32 << 20);
     assert_eq!(scratch(&bounded), scratch(&unrestricted));
     let eighth = Some((3000, 2000));
     let bounded = asset.open_for_regions(eighth, |n| n <= 8 << 20).unwrap();
     let unrestricted = asset.open_for_regions(eighth, |_| true).unwrap();
+    assert!(bounded.is_region_indexed(Plane::Image));
+    assert!(!bounded.has_pending_overview(Plane::Image));
+    assert!(unrestricted.has_pending_overview(Plane::Image));
     assert_eq!(scratch(&unrestricted) - scratch(&bounded), 3000 * 2000 * 3);
 }
 
@@ -625,6 +632,8 @@ fn unsupported_index_keeps_sequential_samples() {
             jpeg,
         );
         let mut indexed = asset.open_for_regions(None, |_| true).unwrap();
+        assert!(!indexed.is_region_indexed(Plane::Image));
+        assert!(!indexed.has_pending_overview(Plane::Image));
         let mut sequential = asset.open(None).unwrap();
         for y in [h - 7, 0] {
             let req = jpeg_request((w, h), [3, y, w, y + 7]);
@@ -713,12 +722,16 @@ fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
         }),
         Err(hayro_interpret::RequestError::Cancelled)
     ));
+    assert!(!source.is_region_indexed(Plane::Image));
+    assert!(!source.has_pending_overview(Plane::Image));
     assert!(!source.retarget_jpeg(None));
     assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(
         source.request(&req).unwrap().data,
         asset.open(None).unwrap().request(&req).unwrap().data
     );
+    assert!(source.is_region_indexed(Plane::Image));
+    assert!(!source.has_pending_overview(Plane::Image));
     let grid = (128, 129);
     assert!(source.retarget_jpeg(Some(grid)));
     let full = jpeg_request(grid, [0, 0, grid.0, grid.1]);

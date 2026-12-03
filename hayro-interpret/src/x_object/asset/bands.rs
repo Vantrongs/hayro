@@ -417,6 +417,22 @@ impl Bands {
         true
     }
 
+    pub(super) fn plane(&self, plane: Plane) -> Option<&Self> {
+        match plane {
+            Plane::Image => Some(self),
+            Plane::Mask if self.layout.mask.is_some() => self.mask.as_deref(),
+            Plane::Mask => None,
+        }
+    }
+
+    pub(super) fn is_region_indexed(&self) -> bool {
+        self.try_index || self.indexed()
+    }
+
+    pub(super) fn has_pending_overview(&self) -> bool {
+        self.try_index || (self.indexed() && !self.window.data.is_empty())
+    }
+
     pub(super) fn indexed(&self) -> bool {
         self.reader
             .with_dependent(|_, r| matches!(r, Producer::Indexed(_)))
@@ -934,6 +950,107 @@ mod tests {
     use super::*;
     use crate::x_object::asset::short_rows::{image, pdf};
     use std::io::Write;
+
+    #[test]
+    fn indexed_jpeg_overview_is_one_shot() {
+        let doc = pdf(&[(
+            "/Width 24 /Height 16 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            include_bytes!("../../../tests/fixtures/baseline-24x16.jpg"),
+        )]);
+        let asset = image(&doc).asset(None);
+        let sequential = asset.open_with_budget(None, |_| true).unwrap();
+        assert!(!sequential.is_region_indexed(Plane::Image));
+        assert!(!sequential.has_pending_overview(Plane::Image));
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        assert!(!source.is_region_indexed(Plane::Mask));
+        assert!(!source.has_pending_overview(Plane::Mask));
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(source.has_pending_overview(Plane::Image));
+        source
+            .bands
+            .as_mut()
+            .unwrap()
+            .read_band(
+                Plane::Image,
+                &(0..24),
+                0..1,
+                &asset.0.samples,
+                true,
+                &|| false,
+            )
+            .unwrap();
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(source.has_pending_overview(Plane::Image));
+        source
+            .request(&ImageRequest {
+                plane: Plane::Image,
+                grid: (24, 16),
+                window: [0, 0, 24, 16],
+                cancel: None,
+            })
+            .unwrap();
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(!source.has_pending_overview(Plane::Image));
+        assert!(source.retarget_jpeg(Some((3, 2))));
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(!source.has_pending_overview(Plane::Image));
+    }
+
+    #[test]
+    fn jpeg_mask_overview_is_independent_and_a_crop_bypasses_it() {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 80)
+            .encode(&[128; 4], 2, 2, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        for height in [2, 3] {
+            let dict = format!("/Width 2 /Height {height} /BPC 8 /SMask 4 0 R");
+            let doc = pdf(&[
+                (&dict, &[100; 6]),
+                ("/Width 2 /Height 2 /BPC 8 /Filter /DCTDecode", &jpeg),
+            ]);
+            let mut source = image(&doc)
+                .asset(None)
+                .open_for_regions(None, |_| true)
+                .unwrap();
+            assert!(!source.is_region_indexed(Plane::Image));
+            assert!(!source.has_pending_overview(Plane::Image));
+            let separate = height == 3;
+            assert_eq!(source.is_region_indexed(Plane::Mask), separate);
+            assert_eq!(source.has_pending_overview(Plane::Mask), separate);
+            if separate {
+                source
+                    .request(&ImageRequest {
+                        plane: Plane::Mask,
+                        grid: (2, 2),
+                        window: [0, 0, 1, 1],
+                        cancel: None,
+                    })
+                    .unwrap();
+                assert!(source.is_region_indexed(Plane::Mask));
+                assert!(!source.has_pending_overview(Plane::Mask));
+            }
+        }
+    }
+
+    #[test]
+    fn plain_mask_has_no_jpeg_index_or_overview() {
+        let doc = pdf(&[
+            (
+                "/Width 24 /Height 16 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 4 0 R",
+                include_bytes!("../../../tests/fixtures/baseline-24x16.jpg"),
+            ),
+            ("/Width 1 /Height 1 /BPC 8", &[255]),
+        ]);
+        let source = image(&doc)
+            .asset(None)
+            .open_for_regions(None, |_| true)
+            .unwrap();
+        assert!(source.layout().mask.is_some());
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(source.has_pending_overview(Plane::Image));
+        assert!(!source.is_region_indexed(Plane::Mask));
+        assert!(!source.has_pending_overview(Plane::Mask));
+    }
 
     #[test]
     fn jpeg_bands_cover_the_drawing_and_release_the_decoder() {

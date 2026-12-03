@@ -417,6 +417,24 @@ impl ImageSource {
         self.decoded.is_none()
     }
 
+    /// Whether the plane has a pending or validated JPEG region index.
+    pub fn is_region_indexed(&self, plane: Plane) -> bool {
+        self.bands
+            .as_ref()
+            .and_then(|b| b.plane(plane))
+            .is_some_and(Bands::is_region_indexed)
+    }
+
+    /// Whether the plane can still produce or supply its one-shot full-plane JPEG overview.
+    pub fn has_pending_overview(&self, plane: Plane) -> bool {
+        self.allow_overview
+            && self
+                .bands
+                .as_ref()
+                .and_then(|b| b.plane(plane))
+                .is_some_and(Bands::has_pending_overview)
+    }
+
     /// Bytes retained in decoder checkpoints.
     pub fn checkpoint_bytes(&self) -> usize {
         self.bands.as_ref().map_or(0, Bands::retained_bytes)
