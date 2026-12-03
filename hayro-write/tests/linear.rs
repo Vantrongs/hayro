@@ -701,3 +701,58 @@ fn unique_large_dct_stream_is_copied_with_bounded_scratch() {
     assert_eq!(stream.try_raw_data().unwrap().as_ref(), body);
     assert_eq!(stream.dict().get::<usize>("Length"), Some(SIZE));
 }
+
+#[test]
+fn large_page_contents_and_form_bodies_stream_with_bounded_scratch() {
+    use hayro_write::pdf_writer::{self, Chunk, StreamingPdf};
+    let mut random = Random(0x7113);
+    let mut body = b"q BI /W 4096 /H 2816 /BPC 8 /CS /G ID\n".to_vec();
+    body.extend((0..4096 * 2816).map(|_| random.below(256) as u8));
+    body.extend_from_slice(b"\nEI Q");
+    let [catalog, tree, page, content] = [1, 2, 3, 4].map(Ref::new);
+    let mut input = pdf_writer::Pdf::new();
+    input.catalog(catalog).pages(tree);
+    input.pages(tree).kids([page]).count(1);
+    input
+        .page(page)
+        .parent(tree)
+        .media_box(pdf_writer::Rect::new(0., 0., 100., 100.))
+        .contents(content);
+    input.stream(content, &body);
+    let source = Pdf::new(input.finish()).unwrap();
+    let mut output =
+        StreamingPdf::new(Vec::with_capacity(2 * body.len() + (128 << 10)), 1, 7).unwrap();
+    let mut next = Ref::new(1);
+    let root = next.bump();
+    let (result, used) = allocations::measure(|| {
+        hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[
+                ExtractionQuery::new_page(0),
+                ExtractionQuery::new_xobject(0),
+                ExtractionQuery::new_xobject(0),
+            ],
+            &mut output,
+        )
+        .unwrap()
+    });
+    assert!(used.peak < 1 << 20, "{used:?}");
+    assert_eq!(result.root_refs[1].unwrap(), result.root_refs[2].unwrap());
+    let mut top = Chunk::new();
+    result.write_catalog(&mut top.indirect(root).start());
+    top.pages(result.page_tree_parent_ref)
+        .kids([result.root_refs[0].unwrap()])
+        .count(1);
+    output.write_chunk(&top).unwrap();
+    let copy = Pdf::new(output.finish(root, next.bump()).unwrap()).unwrap();
+    assert_eq!(copy.pages()[0].try_page_stream().unwrap(), body);
+    let form = result.root_refs[1].unwrap();
+    let form = copy
+        .xref()
+        .get::<Stream<'_>>(hayro_syntax::object::ObjRef::new(form.get() as u32, 0).into())
+        .unwrap();
+    assert!(form.try_raw_data().unwrap().len() > 10 << 20);
+    assert_eq!(form.decoded().unwrap().as_ref(), body);
+}

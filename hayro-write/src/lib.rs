@@ -22,10 +22,9 @@ use hayro_syntax::object::{Dict, ObjRef, Object, Stream, Written};
 use hayro_syntax::page::{ContentError, Page, PageKey, Resources, Rotation};
 
 use hayro_syntax::xref::ContentKey;
-use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref};
-use std::io;
+use pdf_writer::{Chunk, Content, Finish, Name, Rect, Ref, StreamLength};
+use std::io::{self, Write};
 use std::ops::Deref;
-use std::ops::DerefMut;
 use std::rc::Rc;
 
 pub use hayro_syntax;
@@ -91,33 +90,87 @@ pub fn extract_to(
         new_ref,
         chunk_settings,
         queries,
-        Sink::<io::Sink>::Chunks(sink),
+        &mut Sink::<io::Sink>::Chunks(sink),
     )
 }
 
-/// Extracts pages and copies indirect stream bodies directly to a streaming PDF.
+/// Extracts pages to a streaming PDF using `pdf-writer`'s default formatting for indirect stream dictionaries.
 pub fn extract_streaming(
     pdf: &Pdf,
     new_ref: Box<dyn FnMut() -> Ref + '_>,
     chunk_settings: ChunkSettings,
     queries: &[ExtractionQuery],
-    sink: &mut pdf_writer::StreamingPdf<impl io::Write>,
+    sink: &mut pdf_writer::StreamingPdf<impl Write>,
 ) -> Result<ExtractionResult<()>, ExtractToError> {
-    extract_into(pdf, new_ref, chunk_settings, queries, Sink::Streaming(sink))
+    let mut sink = Sink::Streaming {
+        output: sink,
+        wrote: false,
+        pending_page_body: None,
+    };
+    let result = extract_into(pdf, new_ref, chunk_settings, queries, &mut sink);
+    if result.is_err()
+        && let Sink::Streaming {
+            output,
+            wrote: true,
+            ..
+        } = sink
+    {
+        // A rejected dictionary invalidates the writer before it emits any bytes.
+        let _ = output.write_stream(
+            Ref::new(1),
+            StreamLength::Known(0),
+            |_| Err(io::Error::other("extraction aborted")),
+            |_| Ok(()),
+        );
+    }
+    result
 }
 
 enum Sink<'a, W> {
     Chunks(&'a mut dyn FnMut(Chunk) -> io::Result<()>),
-    Streaming(&'a mut pdf_writer::StreamingPdf<W>),
+    Streaming {
+        output: &'a mut pdf_writer::StreamingPdf<W>,
+        wrote: bool,
+        pending_page_body: Option<(Ref, PageBody)>,
+    },
 }
 
 type FormEntries<'r, 'a> = (FormPlacement, Option<&'r Resources<'a>>);
 
-impl<W: io::Write> Sink<'_, W> {
+impl<W: Write> Sink<'_, W> {
     fn chunk(&mut self, chunk: Chunk) -> io::Result<()> {
         match self {
             Self::Chunks(sink) => sink(chunk),
-            Self::Streaming(pdf) => pdf.write_chunk(&chunk),
+            Self::Streaming { output, wrote, .. } => {
+                output.write_chunk(&chunk)?;
+                *wrote |= chunk.len() != 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn page_body<'a>(
+        &mut self,
+        body: PageBody,
+        page: &Page<'a>,
+        ctx: &mut ExtractionContext<'a>,
+        chunk: &mut Chunk,
+    ) -> Result<Ref, ContentError> {
+        match self {
+            Self::Chunks(_) => {
+                let content = encoded_content(page, ctx.encoded.as_mut())?;
+                let id = ctx.new_ref();
+                let mut stream = chunk.stream(id, &content);
+                let Ok(()) = body.entries(&mut *stream, page, ctx);
+                Ok(id)
+            }
+            Self::Streaming {
+                pending_page_body, ..
+            } => {
+                let id = ctx.new_ref();
+                *pending_page_body = Some((id, body));
+                Ok(id)
+            }
         }
     }
 
@@ -141,13 +194,13 @@ impl<W: io::Write> Sink<'_, W> {
                 ctx.completed.push(chunk);
                 Ok::<_, ExtractionError>(())
             })?,
-            Self::Streaming(output) => {
+            Self::Streaming { output, wrote, .. } => {
                 let mut reader = ctx
                     .read_page(|_| stream.decrypted_reader())
                     .map_err(|e| ExtractionError::StreamData(source, e))?;
                 output.write_stream(
                     id,
-                    pdf_writer::StreamLength::Known(reader.remaining()),
+                    StreamLength::Known(reader.remaining()),
                     |dict| ctx.read_page(|ctx| copied_entries(stream, dict, form, ctx)),
                     |out| {
                         let mut block = [0; primitive::BLOCK];
@@ -157,6 +210,7 @@ impl<W: io::Write> Sink<'_, W> {
                         Ok(())
                     },
                 )?;
+                *wrote = true;
             }
         }
         ctx.flush(self)?;
@@ -190,12 +244,12 @@ fn copied_entries<'a, D: primitive::Entries>(
     Ok(())
 }
 
-fn extract_into<W: io::Write>(
+fn extract_into<W: Write>(
     pdf: &Pdf,
     new_ref: Box<dyn FnMut() -> Ref + '_>,
     chunk_settings: ChunkSettings,
     queries: &[ExtractionQuery],
-    mut sink: Sink<'_, W>,
+    sink: &mut Sink<'_, W>,
 ) -> Result<ExtractionResult<()>, ExtractToError> {
     let pages = pdf.pages();
     if let Some(id) = pages.unreadable() {
@@ -214,26 +268,37 @@ fn extract_into<W: io::Write>(
 
         ctx.page = query.page_index;
         let mut pending_form = None;
-        let (mut res, lost) = ctx.watch(&mut sink, |ctx| match query.query_type {
-            ExtractionQueryType::XObject => write_xobject(page()?, query.page_index, None, ctx),
+        let (mut res, lost) = xref.watch(|| match query.query_type {
+            ExtractionQueryType::XObject => write_xobject(page()?, None, &mut ctx, sink),
             ExtractionQueryType::UserSpaceXObject(bbox) => {
-                write_xobject(page()?, query.page_index, Some(bbox), ctx)
+                write_xobject(page()?, Some(bbox), &mut ctx, sink)
             }
             ExtractionQueryType::Page => {
                 let root_ref = ctx.new_ref();
-                write_page(page()?, root_ref, query.page_index, ctx).map(|_| root_ref)
+                write_page(page()?, root_ref, &mut ctx, sink).map(|_| root_ref)
             }
             ExtractionQueryType::Form(obj, placement) => {
-                prepare_form(obj, placement, page()?, ctx, &mut pending_form)
+                prepare_form(obj, placement, page()?, &mut ctx, &mut pending_form)
             }
             ExtractionQueryType::CatalogEntry(key) => {
-                let reference = write_catalog_entry(key, ctx);
+                let reference = write_catalog_entry(key, &mut ctx);
                 if key == OCPROPERTIES && xref.has_optional_content_groups() {
                     oc_properties = Some(reference);
                 }
                 Ok(reference)
             }
-        })?;
+        });
+        if let Sink::Streaming {
+            output,
+            pending_page_body,
+            wrote,
+        } = sink
+            && let Some((id, body)) = pending_page_body.take()
+        {
+            stream_page_body(output, id, body, &pages[query.page_index], &mut ctx)?;
+            *wrote = true;
+        }
+        ctx.flush(sink)?;
         if let Some(id) = lost {
             ctx.fail(match res {
                 Err(error) => error,
@@ -270,14 +335,14 @@ fn extract_into<W: io::Write>(
         )
     });
     if single_source && oc_properties.is_none() && xref.has_optional_content_groups() {
-        let (reference, lost) =
-            ctx.watch(&mut sink, |ctx| write_catalog_entry(OCPROPERTIES, ctx))?;
+        let (reference, lost) = xref.watch(|| write_catalog_entry(OCPROPERTIES, &mut ctx));
+        ctx.flush(sink)?;
         if let Some(id) = lost {
             return Err(ExtractionError::Unreadable(id.into()).into());
         }
         oc_properties = Some(reference);
     }
-    write_dependencies(pdf, &mut ctx, &mut sink)?;
+    write_dependencies(pdf, &mut ctx, sink)?;
 
     if let Some(error) = ctx.error {
         return Err(error.into());
@@ -476,16 +541,6 @@ impl<'a> ExtractionContext<'a> {
         }
     }
 
-    fn watch<T>(
-        &mut self,
-        sink: &mut Sink<'_, impl io::Write>,
-        read: impl FnOnce(&mut Self) -> T,
-    ) -> io::Result<(T, hayro_syntax::lost::Lost)> {
-        let result = self.pdf.xref().watch(|| read(self));
-        self.flush(sink)?;
-        Ok(result)
-    }
-
     fn read_page<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let (result, lost) = self.pdf.xref().watch(|| read(self));
         if let Some(id) = lost {
@@ -494,7 +549,7 @@ impl<'a> ExtractionContext<'a> {
         result
     }
 
-    fn flush(&mut self, sink: &mut Sink<'_, impl io::Write>) -> io::Result<()> {
+    fn flush(&mut self, sink: &mut Sink<'_, impl Write>) -> io::Result<()> {
         // A sink may itself read the source, independently of this extraction.
         for chunk in self.completed.drain(..) {
             sink.chunk(chunk)?;
@@ -550,7 +605,7 @@ fn write_catalog_entry(key: &[u8], ctx: &mut ExtractionContext<'_>) -> Ref {
 fn write_dependencies(
     pdf: &Pdf,
     ctx: &mut ExtractionContext<'_>,
-    sink: &mut Sink<'_, impl io::Write>,
+    sink: &mut Sink<'_, impl Write>,
 ) -> Result<(), ExtractToError> {
     while let Some((source, copy, page)) = ctx.to_copy.pop() {
         ctx.page = page;
@@ -677,8 +732,8 @@ pub fn extract_pages_as_xobject_to_pdf(hayro_pdf: &Pdf, page_indices: &[usize]) 
 fn write_page<'a>(
     page: &Page<'a>,
     page_ref: Ref,
-    page_idx: usize,
     ctx: &mut ExtractionContext<'a>,
+    sink: &mut Sink<'_, impl Write>,
 ) -> Result<(), ExtractionError> {
     drawn_with(page, ctx);
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
@@ -686,13 +741,9 @@ fn write_page<'a>(
     let stream_ref = if let Some(cached) = ctx.page_contents.get(&key) {
         *cached
     } else {
-        let content = encoded_content(page, ctx.encoded.as_mut())
-            .map_err(|e| ExtractionError::Content(page_idx, e))?;
-        let stream_ref = ctx.new_ref();
-
-        chunk
-            .stream(stream_ref, &content)
-            .filter(Filter::FlateDecode);
+        let stream_ref = sink
+            .page_body(PageBody::Contents, page, ctx, &mut chunk)
+            .map_err(|e| ExtractionError::Content(ctx.page, e))?;
         ctx.page_contents.insert(key, stream_ref);
 
         stream_ref
@@ -737,12 +788,12 @@ enum Placement {
 
 fn write_xobject<'a>(
     page: &Page<'a>,
-    page_idx: usize,
     bbox: Option<[f64; 4]>,
     ctx: &mut ExtractionContext<'a>,
+    sink: &mut Sink<'_, impl Write>,
 ) -> Result<Ref, ExtractionError> {
     if bbox.is_some_and(|b| b.iter().any(|x| !x.is_finite())) {
-        return Err(ExtractionError::InvalidBox(page_idx));
+        return Err(ExtractionError::InvalidBox(ctx.page));
     }
     drawn_with(page, ctx);
     let placement = bbox.map_or(Placement::Boxes, |bbox| {
@@ -752,68 +803,99 @@ fn write_xobject<'a>(
     let copy = match ctx.page_forms.get(&key) {
         Some(copy) => *copy,
         None => {
-            let copy = encoded_content(page, ctx.encoded.as_mut())
-                .map(|content| copy_xobject(page, bbox, &content, ctx));
+            let mut chunk = Chunk::with_settings_and_capacity(ctx.chunk_settings, 0);
+            let copy = sink.page_body(PageBody::Form(bbox), page, ctx, &mut chunk);
+            if chunk.len() != 0 {
+                ctx.completed.push(chunk);
+            }
             ctx.page_forms.insert(key, copy);
             copy
         }
     };
-    copy.map_err(|e| ExtractionError::Content(page_idx, e))
+    copy.map_err(|e| ExtractionError::Content(ctx.page, e))
 }
 
-fn copy_xobject<'a>(
-    page: &Page<'a>,
-    bbox: Option<[f64; 4]>,
-    encoded_stream: &[u8],
-    ctx: &mut ExtractionContext<'a>,
-) -> Ref {
-    let xobj_ref = ctx.new_ref();
-    let mut chunk = Chunk::with_settings(ctx.chunk_settings);
-    let mut x_object = chunk.form_xobject(xobj_ref, encoded_stream);
-    x_object.deref_mut().filter(Filter::FlateDecode);
+#[derive(Clone, Copy)]
+enum PageBody {
+    Contents,
+    Form(Option<[f64; 4]>),
+}
 
-    if let Some(coords) = bbox {
-        let mut array = x_object.insert(Name(b"BBox")).array();
-        for coord in coords {
-            array.item(
-                pdf_writer::NumberToken::new(coord.to_string().as_bytes())
-                    .expect("finite coordinate"),
-            );
+impl PageBody {
+    fn entries<'a, D: primitive::Entries>(
+        self,
+        dict: &mut D,
+        page: &Page<'a>,
+        ctx: &mut ExtractionContext<'a>,
+    ) -> Result<(), D::Error> {
+        if matches!(self, Self::Form(_)) {
+            dict.entry(Name(TYPE))?.primitive(Name(XOBJECT));
+            dict.entry(Name(SUBTYPE))?.primitive(Name(b"Form"));
         }
-    } else {
-        let bbox = page.crop_box();
-        let initial_transform = page.initial_transform(false);
-
-        x_object.bbox(Rect::new(
-            bbox.x0 as f32,
-            bbox.y0 as f32,
-            bbox.x1 as f32,
-            bbox.y1 as f32,
-        ));
-
-        let i = initial_transform.as_coeffs();
-        x_object.matrix([
-            i[0] as f32,
-            i[1] as f32,
-            i[2] as f32,
-            i[3] as f32,
-            i[4] as f32,
-            i[5] as f32,
-        ]);
+        dict.entry(Name(b"Filter"))?.primitive(Name(b"FlateDecode"));
+        let Self::Form(bbox) = self else {
+            return Ok(());
+        };
+        if let Some(coords) = bbox {
+            let mut array = dict.entry(Name(BBOX))?.array();
+            for coord in coords {
+                array.item(
+                    pdf_writer::NumberToken::new(coord.to_string().as_bytes())
+                        .expect("finite coordinate"),
+                );
+            }
+        } else {
+            dict.entry(Name(BBOX))?
+                .primitive(convert_rect(&page.crop_box()));
+            dict.entry(Name(MATRIX))?
+                .array()
+                .items(page.initial_transform(false).as_coeffs().map(|n| n as f32));
+        }
+        resource_entries(page.resources(), ctx, dict.entry(Name(RESOURCES))?.dict());
+        if let Some(group) = page.raw().get_written(GROUP) {
+            primitive::write(&group, dict.entry(Name(GROUP))?, ctx);
+        }
+        Ok(())
     }
+}
 
-    serialize_resources(page.resources(), ctx, &mut x_object);
-
-    let raw_dict = page.raw();
-
-    if let Some(group) = raw_dict.get_written(GROUP) {
-        primitive::write(&group, x_object.insert(Name(GROUP)), ctx);
+fn stream_page_body<'a>(
+    output: &mut pdf_writer::StreamingPdf<impl Write>,
+    id: Ref,
+    body: PageBody,
+    page: &Page<'a>,
+    ctx: &mut ExtractionContext<'a>,
+) -> Result<(), ExtractToError> {
+    let mut source_error = None;
+    let result = output.write_stream(
+        id,
+        StreamLength::Indirect(ctx.new_ref()),
+        |dict| ctx.read_page(|ctx| body.entries(dict, page, ctx)),
+        |out| {
+            let mut encoder = encoder(out);
+            let mut written = Ok(());
+            let mut sink_loss = None;
+            let decoded = page.try_page_stream_to(&mut |data| {
+                if written.is_ok() {
+                    let (result, lost) = page.xref().apart(|| encoder.write_all(data));
+                    written = result;
+                    sink_loss = sink_loss.or(lost);
+                }
+            });
+            page.xref().note(sink_loss);
+            written?;
+            if let Err(e) = decoded {
+                source_error = Some(e);
+                return Err(io::Error::other("unreadable page contents"));
+            }
+            encoder.finish()?;
+            Ok(())
+        },
+    );
+    if let Some(e) = source_error {
+        return Err(ExtractionError::Content(ctx.page, e).into());
     }
-
-    x_object.finish();
-    ctx.completed.push(chunk);
-
-    xobj_ref
+    Ok(result?)
 }
 
 fn encoded_content<'a>(
@@ -839,8 +921,7 @@ fn encoded_content<'a>(
 }
 
 fn encode_page_stream(page: &Page<'_>) -> Result<Rc<Vec<u8>>, ContentError> {
-    use std::io::Write;
-    let mut encoder = encoder();
+    let mut encoder = encoder(Vec::new());
     page.try_page_stream_to(&mut |data| encoder.write_all(data).unwrap())?;
     Ok(Rc::new(encoder.finish().unwrap()))
 }
@@ -954,16 +1035,14 @@ fn category_copy<'a>(category: &Dict<'a>, ctx: &mut ExtractionContext<'a>) -> Re
 
 /// Compress bytes for a `FlateDecode` stream.
 pub fn deflate_encode(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-
-    let mut e = encoder();
+    let mut e = encoder(Vec::new());
     e.write_all(data).unwrap();
     e.finish().unwrap()
 }
 
-fn encoder() -> ZlibEncoder<Vec<u8>> {
+fn encoder<W: Write>(out: W) -> ZlibEncoder<W> {
     const COMPRESSION_LEVEL: u32 = 4;
-    ZlibEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL))
+    ZlibEncoder::new(out, Compression::new(COMPRESSION_LEVEL))
 }
 
 fn convert_rect(hy_rect: &hayro_syntax::object::Rect) -> Rect {

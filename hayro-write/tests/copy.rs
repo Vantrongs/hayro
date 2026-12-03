@@ -1408,12 +1408,13 @@ fn streaming_preserves_encrypted_appearances_shared_fonts_and_optional_content()
 
 #[test]
 fn streaming_body_io_errors_reach_the_caller_and_prevent_finalization() {
-    struct RejectAppearance;
-    impl std::io::Write for RejectAppearance {
+    struct RejectBody(bool);
+    impl std::io::Write for RejectBody {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            if data == b"/Logo Do" {
+            if self.0 {
                 return Err(std::io::Error::other("body rejected"));
             }
+            self.0 = data.ends_with(b"\nstream\n");
             Ok(data.len())
         }
 
@@ -1422,17 +1423,116 @@ fn streaming_body_io_errors_reach_the_caller_and_prevent_finalization() {
         }
     }
     let source = shared_stamp("");
-    let mut output = pdf_writer::StreamingPdf::new(RejectAppearance, 1, 7).unwrap();
+    for query in [
+        ExtractionQuery::new_form(ObjRef::new(7, 0), 0, AT),
+        ExtractionQuery::new_page(0),
+        ExtractionQuery::new_xobject(0),
+    ] {
+        let mut output = pdf_writer::StreamingPdf::new(RejectBody(false), 1, 7).unwrap();
+        let mut next = Ref::new(1);
+        let failed = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[query],
+            &mut output,
+        );
+        assert!(
+            matches!(failed,Err(hayro_write::ExtractToError::Sink(e)) if e.to_string()=="body rejected")
+        );
+        assert!(output.finish(next.bump(), next.bump()).is_err());
+    }
+}
+
+#[test]
+fn required_stream_failure_after_a_page_chunk_prevents_finalization() {
+    let source = graph(11, |_| {
+        fixtures::stream("/F (external) /ColorSpace 13 0 R", b"x")
+    });
+    let mut bytes = Vec::new();
+    let mut output = pdf_writer::StreamingPdf::new(&mut bytes, 1, 7).unwrap();
     let mut next = Ref::new(1);
     let failed = hayro_write::extract_streaming(
         &source,
         Box::new(|| next.bump()),
         ChunkSettings::default(),
-        &[ExtractionQuery::new_form(ObjRef::new(7, 0), 0, AT)],
+        &[ExtractionQuery::new_page(0)],
         &mut output,
     );
     assert!(
-        matches!(failed,Err(hayro_write::ExtractToError::Sink(e)) if e.to_string()=="body rejected")
+        matches!(failed, Err(hayro_write::ExtractToError::Source(ExtractionError::StreamData(id, _))) if id == ObjRef::new(11, 0))
     );
     assert!(output.finish(next.bump(), next.bump()).is_err());
+    assert!(bytes.windows(11).any(|s| s == b"/Type /Page"));
+    assert!(!bytes.windows(4).any(|s| s == b"xref"));
+}
+
+#[test]
+fn streamed_page_content_errors_keep_the_source_cause() {
+    let source = graph(5, |_| fixtures::stream("/F (external)", b"x"));
+    for query in [
+        ExtractionQuery::new_page(0),
+        ExtractionQuery::new_xobject(0),
+    ] {
+        let mut next = Ref::new(1);
+        let mut output = pdf_writer::StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+        let failed = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[query],
+            &mut output,
+        );
+        assert!(
+            matches!(failed, Err(hayro_write::ExtractToError::Source(ExtractionError::Content(0, ContentError::Decode(Some(id), _)))) if id.obj_number == 5)
+        );
+        assert!(output.finish(next.bump(), next.bump()).is_err());
+    }
+}
+
+#[test]
+fn streaming_matches_chunk_extraction_for_aes_and_indirect_lengths() {
+    let aes =
+        Pdf::new(include_bytes!("../../tests/pdfs/custom/encrypted_aes_128.pdf").to_vec()).unwrap();
+    let indirect = Pdf::new(fixtures::one_page(
+        200,
+        "/Contents 4 0 R",
+        vec![
+            b"<< /Length 5 0 R >>\nstream\nq %endstream Q\nendstream".to_vec(),
+            b"14".to_vec(),
+        ],
+    ))
+    .unwrap();
+    for (source, id) in [(aes, 3), (indirect, 4)] {
+        let source_id = ObjRef::new(id, 0);
+        let expected = source.pages()[0].try_page_stream().unwrap();
+        assert!(!expected.is_empty());
+        let queries = [ExtractionQuery::new_form(source_id, 0, AT)];
+        let extracted = run(&source, &queries).unwrap();
+        let buffered = reread(&extracted);
+        let mut next = Ref::new(1);
+        let catalog = next.bump();
+        let mut output = pdf_writer::StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+        let result = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &queries,
+            &mut output,
+        )
+        .unwrap();
+        let mut top = pdf_writer::Chunk::new();
+        result.write_catalog(&mut top.indirect(catalog).start());
+        top.pages(result.page_tree_parent_ref).count(0);
+        output.write_chunk(&top).unwrap();
+        let streamed = Pdf::new(output.finish(catalog, next.bump()).unwrap()).unwrap();
+        for (pdf, id) in [
+            (&buffered, extracted.root_refs[0].unwrap()),
+            (&streamed, result.root_refs[0].unwrap()),
+        ] {
+            let form = get(pdf, id);
+            assert_eq!(form.try_raw_data().unwrap().as_ref(), expected);
+            assert_eq!(form.dict().get::<usize>("Length"), Some(expected.len()));
+        }
+    }
 }

@@ -458,7 +458,7 @@ impl ImageSource {
         self.decoded.is_none()
     }
 
-    /// Whether any producer serving the plane has a pending or validated JPEG region index.
+    /// Whether any producer serving the plane has a JPEG region index.
     pub fn is_region_indexed(&self, plane: Plane) -> bool {
         self.plane_layouts(plane)
             .into_iter()
@@ -675,7 +675,12 @@ impl ImageSource {
                             overview.push_stripe(first, cols.clone(), stripe);
                         }
                     },
-                )?;
+                )
+                .inspect_err(|error| {
+                    if *error == RequestError::Failed {
+                        self.overview[request.plane as usize] = None;
+                    }
+                })?;
             if poll()
                 || self
                     .token
@@ -746,7 +751,9 @@ impl ImageSource {
 
         Ok((
             ImageRegion::from_area(area, plane, grid, w, work),
-            extra.map(|(g, a)| ImageRegion::from_area(a, plane, g, [0, 0, g.0, g.1], work)),
+            extra.map(|(g, a)| {
+                ImageRegion::from_area(a, plane, g, [0, 0, g.0, g.1], Work::default())
+            }),
         ))
     }
 

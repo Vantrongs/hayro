@@ -283,8 +283,10 @@ impl Bands {
         &mut self,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<(), RequestError> {
+        let held = self
+            .own_retained_bytes()
+            .saturating_add(self.band_buffers());
         if let Some(mask) = &mut self.mask {
-            let held = self.reader.with_dependent(|_, p| p.retained_bytes());
             mask.enable_regions(&|n| fits(held.saturating_add(n)))?;
         }
         let held = self.open_bytes();
@@ -410,6 +412,11 @@ impl Bands {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
+        self.own_retained_bytes()
+            .saturating_add(self.mask.as_ref().map_or(0, |m| m.retained_bytes()))
+    }
+
+    fn own_retained_bytes(&self) -> usize {
         let producer_bytes = self.reader.with_dependent(|_, p| p.retained_bytes());
         self.window
             .data
@@ -417,7 +424,6 @@ impl Bands {
             .saturating_add(size_of::<Self>())
             .saturating_add(self.scratch.capacity())
             .saturating_add(producer_bytes)
-            .saturating_add(self.mask.as_ref().map_or(0, |m| m.retained_bytes()))
     }
 
     pub(super) fn retarget(
@@ -426,10 +432,20 @@ impl Bands {
         hint: Option<(u32, u32)>,
     ) -> bool {
         if !self.reducible {
-            return self.any_indexed();
+            let usable = |band: &Self| {
+                band.reader.with_dependent(|_, r| match r {
+                    Producer::Indexed(index) => Some(!index.is_failed()),
+                    _ => None,
+                })
+            };
+            return match (usable(self), self.mask.as_deref().and_then(usable)) {
+                (Some(false), _) | (_, Some(false)) if self.layout.mask.is_none() => false,
+                (Some(true), _) | (_, Some(true)) => true,
+                _ => false,
+            };
         }
         let Some(pitch) = self.reader.with_dependent_mut(|_, r| match r {
-            Producer::Indexed(reader) => Some(reader.set_target(hint)),
+            Producer::Indexed(reader) if !reader.is_failed() => Some(reader.set_target(hint)),
             _ => None,
         }) else {
             return false;
@@ -1012,8 +1028,14 @@ impl NativeLayout {
         .min((mapped[3] - mapped[1]) as usize);
         let indexed = self.mcu.map_or(0, |(dx, dy)| {
             let padded = columns.saturating_add(4 * dx);
+            // zune-jpeg's ScaledPlane holds eight dimensions, a transform, flags and a sample Vec.
+            const PLANE_DESCRIPTOR: usize = 10 * size_of::<usize>() + size_of::<Vec<i16>>();
+            const PLANES: usize = 4;
+            let aligned = padded.div_ceil(16).saturating_mul(16);
             padded
-                .saturating_mul(4 * (2 * dy + 1) * size_of::<i16>() + (2 * dy + 1) * self.channels)
+                .saturating_mul(PLANES * 2 * dy * size_of::<i16>() + (2 * dy + 1) * self.channels)
+                .saturating_add(aligned.saturating_mul(PLANES * size_of::<i16>()))
+                .saturating_add(PLANES * PLANE_DESCRIPTOR)
                 .saturating_add(self.growth)
         });
         let companion_window = if self.mcu.is_none() && self.buffers != 0 {
