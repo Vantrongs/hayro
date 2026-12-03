@@ -245,9 +245,28 @@ pub(crate) struct Listed<'a> {
     named: Named<'a>,
 }
 
-enum Named<'a> {
+pub(crate) enum Named<'a> {
     Object(ObjRef),
     Written(Dict<'a>),
+}
+
+impl<'a> Named<'a> {
+    pub(crate) fn id(&self) -> Id<'a> {
+        match self {
+            Self::Object(r) => Id::Object(*r),
+            Self::Written(d) => Id::Written(d.content_key()),
+        }
+    }
+
+    pub(crate) fn resolve_parent(self, objects: &Objects<'a>) -> Option<Entries<'a>> {
+        let dict = match self {
+            Self::Object(r) => {
+                Dict::try_from(objects.read.as_ref()?.xref.get::<Object<'a>>(r.into())?).ok()?
+            }
+            Self::Written(d) => d,
+        };
+        Some(Entries(dict, objects.clone()))
+    }
 }
 
 impl<'a> Objects<'a> {
@@ -339,11 +358,15 @@ impl<'a> Annots<'a> {
             .into_iter()
             .flat_map(|a| a.dictionary_entries())
             .map(|(index, entry)| {
-                let (id, named) = match entry {
-                    MaybeRef::Ref(r) => (Id::Object(r), Named::Object(r)),
-                    MaybeRef::NotRef(d) => (Id::Written(d.content_key()), Named::Written(d)),
+                let named = match entry {
+                    MaybeRef::Ref(r) => Named::Object(r),
+                    MaybeRef::NotRef(d) => Named::Written(d),
                 };
-                Listed { index, id, named }
+                Listed {
+                    index,
+                    id: named.id(),
+                    named,
+                }
             })
     }
 }
@@ -787,8 +810,12 @@ impl<'a> Entries<'a> {
         self.1.own(&self.0)
     }
 
-    pub(crate) fn parent(&self) -> Option<Self> {
-        self.dict(b"Parent")
+    pub(crate) fn parent(&self) -> Option<Named<'a>> {
+        match self.0.get_raw::<Object<'a>>(b"Parent")? {
+            MaybeRef::Ref(r) => Some(Named::Object(r)),
+            MaybeRef::NotRef(Object::Dict(d)) => Some(Named::Written(d)),
+            MaybeRef::NotRef(_) => None,
+        }
     }
 }
 

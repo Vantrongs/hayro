@@ -18,6 +18,7 @@ smallvec = { workspace = true }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 
 [dev-dependencies]
+hayro-syntax = { workspace = true, features = ["work-counters"] }
 hayro-interpret = { workspace = true, features = ["embed-fonts"] }
 
 [lints]

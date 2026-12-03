@@ -263,11 +263,13 @@ pub struct Appearances<'a> {
     visibility_loss: hayro_syntax::lost::Lost,
     visibility: RefCell<OcgState>,
     fonts: Fonts,
-    fields: RefCell<Known<'a>>,
+    page_cache: RefCell<PageCache<'a>>,
+    parent_objects: Objects<'a>,
+    ancestors: RefCell<hash::Map<Id<'a>, Option<Field<'a>>>>,
 }
 
 #[derive(Default)]
-struct Known<'a> {
+struct PageCache<'a> {
     current: Option<(Id<'a>, ViewKey)>,
     objects: Objects<'a>,
     form: Option<Observed<Option<Entries<'a>>>>,
@@ -276,7 +278,6 @@ struct Known<'a> {
     lists: Kept<AnnotationSelection, Plans<'a>>,
     pages: Kept<AnnotationSelection, Rc<[Drawn<'a>]>>,
     states: Kept<(Location<'a>, Source<'a>), State<'a>>,
-    fields: hash::Map<Location<'a>, Option<Field<'a>>>,
     shaped: Kept<TextKey<'a>, Result<Rc<Shaped>, Unsupported>>,
     stamps: Kept<Source<'a>, Result<Rc<icons::StampText>, Unsupported>>,
     styles: Kept<(Source<'a>, bool), Result<Style, Unsupported>>,
@@ -356,22 +357,24 @@ impl<'a> Appearances<'a> {
             visibility_loss,
             visibility: RefCell::new(visibility),
             fonts: Fonts::new(font_resolver),
-            fields: RefCell::default(),
+            page_cache: RefCell::default(),
+            parent_objects: Objects::new(xref),
+            ancestors: RefCell::default(),
         }
     }
 
     fn form(&self) -> Option<Entries<'a>> {
-        let known = self.fields.borrow().form.clone();
+        let known = self.page_cache.borrow().form.clone();
         known
             .unwrap_or_else(|| {
                 let made = Observed::read(self.xref, || {
-                    self.fields
+                    self.page_cache
                         .borrow()
                         .objects
                         .catalog()
                         .and_then(|root| root.dict(b"AcroForm"))
                 });
-                self.fields.borrow_mut().form = Some(made.clone());
+                self.page_cache.borrow_mut().form = Some(made.clone());
                 made
             })
             .replay(self.xref)
@@ -379,9 +382,9 @@ impl<'a> Appearances<'a> {
 
     /// Release cached data for the current annotation array and view.
     pub fn clear_page(&self) {
-        let mut known = self.fields.borrow_mut();
+        let mut known = self.page_cache.borrow_mut();
         if known.current.is_some() {
-            *known = Known::default();
+            *known = PageCache::default();
         }
     }
 
@@ -398,12 +401,12 @@ impl<'a> Appearances<'a> {
             return Rc::from([]);
         };
         let key = (annots.id(), view.key());
-        let mut known = self.fields.borrow_mut();
+        let mut known = self.page_cache.borrow_mut();
         if known.current.is_none_or(|(array, _)| array != key.0) {
-            *known = Known {
+            *known = PageCache {
                 current: Some(key),
                 objects: Objects::new(self.xref),
-                ..Known::default()
+                ..PageCache::default()
             };
         } else if known.current.replace(key) != Some(key) {
             known.generated.clear();
@@ -430,7 +433,7 @@ impl<'a> Appearances<'a> {
         annots: &Annots<'a>,
         selection: AnnotationSelection,
     ) -> Vec<(usize, Rc<Plan<'a>>)> {
-        let entries = annots.entries(&self.fields.borrow().objects);
+        let entries = annots.entries(&self.page_cache.borrow().objects);
         entries
             .filter_map(|listed| {
                 let plan = self.once(
@@ -444,7 +447,7 @@ impl<'a> Appearances<'a> {
     }
 
     fn plan(&self, listed: &Listed<'a>, selection: AnnotationSelection) -> Option<Rc<Plan<'a>>> {
-        let annot = self.fields.borrow().objects.annotation(listed)?;
+        let annot = self.page_cache.borrow().objects.annotation(listed)?;
         let subtype = annot.name(SUBTYPE);
         let fixed = |look, placed| {
             let annotation = Rc::new(Annotation {
@@ -779,20 +782,20 @@ impl<'a> Appearances<'a> {
 
     fn once<K: Eq + std::hash::Hash, V: Clone>(
         &self,
-        map: for<'k> fn(&'k mut Known<'a>) -> &'k mut Kept<K, V>,
+        map: for<'k> fn(&'k mut PageCache<'a>) -> &'k mut Kept<K, V>,
         key: Option<K>,
         make: impl FnOnce() -> V,
     ) -> V {
         let Some(key) = key else {
             return make();
         };
-        let known = map(&mut self.fields.borrow_mut()).get(&key).cloned();
+        let known = map(&mut self.page_cache.borrow_mut()).get(&key).cloned();
         if let Some(made) = known {
             return made.replay(self.xref);
         }
         // Made without the map borrowed: making may look other things up.
         let made = Observed::read(self.xref, make);
-        map(&mut self.fields.borrow_mut()).insert(key, made.clone());
+        map(&mut self.page_cache.borrow_mut()).insert(key, made.clone());
         made.replay(self.xref)
     }
 
@@ -866,11 +869,11 @@ impl<'a> Appearances<'a> {
     ) -> DefaultAppearance {
         let make = || text::default_appearance(&read().unwrap_or_default());
         if source.is_none() {
-            let known = self.fields.borrow().form_appearance;
+            let known = self.page_cache.borrow().form_appearance;
             known
                 .unwrap_or_else(|| {
                     let made = Observed::read(self.xref, make);
-                    self.fields.borrow_mut().form_appearance = Some(made);
+                    self.page_cache.borrow_mut().form_appearance = Some(made);
                     made
                 })
                 .replay(self.xref)
@@ -882,19 +885,22 @@ impl<'a> Appearances<'a> {
     fn field(&self, annot: &Entries<'a>) -> Option<Field<'a>> {
         let mut on_walk = hash::Set::new();
         on_walk.insert(annot.location());
-        let mut walk: Vec<(Option<Location<'a>>, Entries<'a>)> = vec![(None, annot.clone())];
+        let mut walk: Vec<(Option<Id<'a>>, Entries<'a>)> = vec![(None, annot.clone())];
         let (mut field, walk_loss) = self.xref.watch(|| {
             loop {
                 let node = &walk[walk.len() - 1].1;
                 let Some(parent) = node.parent() else {
                     break Some(Field::default());
                 };
-                let id = parent.location();
-                let known = self.fields.borrow().fields.get(&id).cloned();
+                let id = parent.id();
+                let known = self.ancestors.borrow().get(&id).cloned();
                 if let Some(field) = known {
                     break field;
                 }
-                if !on_walk.insert(id) {
+                let Some(parent) = parent.resolve_parent(&self.parent_objects) else {
+                    break Some(Field::default());
+                };
+                if !on_walk.insert(parent.location()) {
                     break None;
                 }
                 walk.push((Some(id), parent));
@@ -903,7 +909,7 @@ impl<'a> Appearances<'a> {
         let (fields, inherit_loss) = self.xref.watch(|| {
             let mut fields = Vec::new();
             for (id, node) in walk.into_iter().rev() {
-                field = field.clone().map(|above| above.below(&node));
+                field = field.as_ref().map(|above| above.below(&node, id.is_some()));
                 fields.extend(id.map(|id| (id, field.clone())));
             }
             fields
@@ -911,7 +917,7 @@ impl<'a> Appearances<'a> {
         if walk_loss.is_some() || inherit_loss.is_some() {
             return field;
         }
-        let known = &mut self.fields.borrow_mut().fields;
+        let mut known = self.ancestors.borrow_mut();
         for (id, field) in fields {
             known.insert(id, field);
         }
@@ -952,10 +958,14 @@ impl Inherited {
 struct Field<'a>([Option<Entries<'a>>; Inherited::ALL.len()]);
 
 impl<'a> Field<'a> {
-    fn below(&self, node: &Entries<'a>) -> Self {
+    fn below(&self, node: &Entries<'a>, ancestor: bool) -> Self {
         Self(std::array::from_fn(|i| {
             if node.present(Inherited::ALL[i].key()) {
-                Some(node.clone())
+                Some(if ancestor {
+                    node.shared()
+                } else {
+                    node.clone()
+                })
             } else {
                 self.0[i].clone()
             }
