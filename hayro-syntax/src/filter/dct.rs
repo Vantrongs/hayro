@@ -369,6 +369,29 @@ impl<'a> JpegRows<'a> {
         }))
     }
 
+    /// Opens a baseline JPEG index that validates entropy as its regions are visited.
+    pub fn into_lazy_regions(mut self) -> Result<Option<LazyJpegRegions<'a>>, DecodeFailure> {
+        let extent = self.pdf_extent()?;
+        let scale = self
+            .decoder
+            .options()
+            .jpeg_get_scale()
+            .unwrap_or(JpegScale::Full);
+        self.decoder.set_skip_indexed_trailer_metadata(true);
+        let Some(decoder) = self.decoder.into_lazy_indexed().map_err(decode_failure)? else {
+            return Ok(None);
+        };
+        let reader = LazyJpegRegions {
+            decoder,
+            extent,
+            scale,
+            owned: self.owned_input_bytes,
+            failed: false,
+        };
+        reader.check_extent()?;
+        Ok(Some(reader))
+    }
+
     /// Upper bound for the entropy index while it is being built.
     pub fn index_scratch(&mut self) -> Result<Option<usize>, DecodeFailure> {
         if !self.decoder.can_index().map_err(decode_failure)? {
@@ -383,7 +406,7 @@ impl<'a> JpegRows<'a> {
             .min(columns * rows)
             .next_power_of_two()
             .max(4);
-        let sparse = (rows * columns.div_ceil(32) * 128).min(2 << 20);
+        let sparse = sparse_index_bytes(columns, rows);
         Ok(Some(sparse.max(restarts.saturating_mul(
             if extent > u32::MAX as usize {
                 size_of::<usize>()
@@ -551,6 +574,142 @@ impl JpegRegions<'_> {
         transform(self.decoder.output_colorspace(), &mut out[..len]);
         Ok(())
     }
+}
+
+/// Random access to a baseline JPEG with on-demand entropy validation.
+pub struct LazyJpegRegions<'a> {
+    decoder: zune_jpeg::LazyIndexedJpeg<ZCursor<Cow<'a, [u8]>>>,
+    extent: usize,
+    failed: bool,
+    owned: usize,
+    scale: JpegScale,
+}
+
+impl LazyJpegRegions<'_> {
+    fn check_extent(&self) -> Result<(), DecodeFailure> {
+        if self.failed
+            || self
+                .decoder
+                .eoi_offset()
+                .is_some_and(|end| end != self.extent)
+        {
+            return Err(DecodeFailure::ImageDecode);
+        }
+        Ok(())
+    }
+
+    /// Bytes retained by the decoder, its checkpoints and owned input.
+    pub fn retained_bytes(&self) -> usize {
+        self.owned
+            .saturating_add(2 * size_of::<Self>())
+            .saturating_add(self.decoder.metadata_bytes())
+            .saturating_add(self.decoder.checkpoint_bytes())
+    }
+
+    /// Selects the coarsest supported grid covering the target and returns its pitch.
+    pub fn set_target(&mut self, target: Option<(u32, u32)>) -> u32 {
+        self.scale =
+            scale_for(self.decoder.dimensions(JpegScale::Full), target).unwrap_or(JpegScale::Full);
+        self.scale.denominator() as u32
+    }
+
+    /// Upper bound for additional sparse checkpoint storage on future reads.
+    pub fn pending_checkpoint_bytes(&self) -> usize {
+        if self.decoder.eoi_offset().is_some() {
+            return 0;
+        }
+        let (columns, rows) = self.decoder.mcu_dimensions();
+        sparse_index_bytes(columns, rows).saturating_sub(self.decoder.checkpoint_bytes())
+    }
+
+    /// Earliest window ends (exclusive thresholds) that can reach the trailer, and its workspace.
+    pub fn pending_trailer(&self) -> Option<([usize; 2], usize)> {
+        if self.decoder.eoi_offset().is_some() {
+            return None;
+        }
+        let (cols, rows) = self.decoder.mcu_dimensions();
+        let (dx, dy) = self.mcu_size();
+        // Upsampling can reach the final MCU from its immediate neighbor.
+        Some((
+            [cols.saturating_sub(2) * dx, rows.saturating_sub(2) * dy],
+            TABLE_WORKSPACE,
+        ))
+    }
+
+    /// Dimensions of one MCU on the current output grid.
+    pub fn mcu_size(&self) -> (usize, usize) {
+        self.decoder.mcu_size(self.scale)
+    }
+
+    /// Visits packed sample stripes in a pixel window and returns the entropy MCU count.
+    pub fn read_stripes<E: From<DecodeFailure>>(
+        &mut self,
+        columns: Range<u32>,
+        rows: Range<u32>,
+        poll: &dyn Fn() -> bool,
+        mut emit: impl FnMut(u32, Vec<u8>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.check_extent()?;
+        let (w, h) = self.decoder.dimensions(self.scale);
+        let (dx, dy) = self.mcu_size();
+        let x = columns.start as usize..columns.end as usize;
+        let y = rows.start as usize..rows.end as usize;
+        if x.is_empty() || y.is_empty() || x.end > w || y.end > h {
+            return Err(DecodeFailure::ImageDecode.into());
+        }
+        let mx = x.start / dx..x.end.div_ceil(dx);
+        let my = y.start / dy..y.end.div_ceil(dy);
+        let colorspace = self.decoder.output_colorspace();
+        let c = colorspace.num_components();
+        let stride = ((mx.end * dx).min(w) - mx.start * dx) * c;
+        let skip = (x.start % dx) * c;
+        let width = x.len() * c;
+        let mut failure = None;
+        let visited = self.decoder.decode_mcu_region_stripes_with_poll(
+            self.scale,
+            mx,
+            my,
+            poll,
+            |first, stripe| {
+                if poll() {
+                    return Err(zune_jpeg::errors::DecodeErrors::Cancelled);
+                }
+                let start = first.max(y.start);
+                let end = (first + stripe.len() / stride).min(y.end);
+                if start < end {
+                    let mut native = Vec::with_capacity((end - start) * width);
+                    for row in stripe[(start - first) * stride..(end - first) * stride]
+                        .chunks_exact(stride)
+                    {
+                        native.extend_from_slice(&row[skip..skip + width]);
+                    }
+                    transform(colorspace, &mut native);
+                    if let Err(e) = emit(start as u32, native) {
+                        failure = Some(e);
+                        return Err(zune_jpeg::errors::DecodeErrors::FormatStatic(
+                            "Stripe consumer failed",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        let visited = visited.map_err(decode_failure).inspect_err(|error| {
+            self.failed = !matches!(error, DecodeFailure::Cancelled);
+        })?;
+        self.check_extent()?;
+        Ok(visited)
+    }
+}
+
+// A marker buffer may double on growth, and a redefined Huffman table saves the first SOS tables.
+const TABLE_WORKSPACE: usize = 2 * u16::MAX as usize + size_of::<JpegRows<'static>>();
+
+fn sparse_index_bytes(columns: usize, rows: usize) -> usize {
+    (rows * columns.div_ceil(32) * 128).min(2 << 20)
 }
 
 fn decode_failure(error: zune_jpeg::errors::DecodeErrors) -> DecodeFailure {

@@ -133,6 +133,10 @@ fn image_asset(
             data,
         ));
     }
+    from_objects(objects)
+}
+
+fn from_objects(objects: Vec<Vec<u8>>) -> hayro_interpret::ImageAsset {
     let pdf = Pdf::new(common::one_page(
         32,
         "/Contents 4 0 R /Resources << /XObject << /I 5 0 R >> >>",
@@ -489,10 +493,9 @@ fn jpeg_overview_and_reverse_crops_share_the_index_across_scales() {
             let (w, h) = grid;
             let full = jpeg_request(grid, [0, 0, w, h]);
             let expected = asset.open(Some(grid)).unwrap().request(&full).unwrap();
-            if !indexed.retarget_jpeg(Some(grid)) {
-                assert_eq!(d, 8);
+            assert!(indexed.retarget_jpeg(Some(grid)));
+            if d == 8 {
                 assert_eq!(indexed.request(&full).unwrap().data, expected.data);
-                assert!(indexed.retarget_jpeg(Some(grid)));
             }
             assert_eq!(indexed.layout().image.to_image, (d as f64, d as f64));
             for (x, y) in [
@@ -547,10 +550,12 @@ fn one_bin_full_extent_stays_within_the_cold_request_budget() {
         let full = generous.request_scratch(req.plane, req.grid).unwrap()(req.window);
         if supported {
             let frame_bytes = 1024 * 1025 * 3;
-            assert_eq!(full - scratch, frame_bytes);
+            assert_eq!(full, scratch);
             assert!(used.largest < frame_bytes);
             assert!(generous.has_pending_overview(Plane::Image));
-            let (result, fused) = allocations::measure(|| generous.request(&req).unwrap());
+            let ((result, overview), fused) =
+                allocations::measure(|| generous.request_with_overview(&req).unwrap());
+            assert_eq!(overview.unwrap().data.len(), frame_bytes);
             assert_eq!(fused.largest, frame_bytes);
             assert_eq!(result.data, expected.data);
             assert!(!generous.has_pending_overview(Plane::Image));
@@ -567,7 +572,7 @@ fn one_bin_full_extent_stays_within_the_cold_request_budget() {
 
 #[test]
 fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
-    let mut jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let mut jpeg = baseline(0, jpeg_encoder::SamplingFactor::R_4_2_0);
     let sof = jpeg.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
     jpeg[sof + 5..sof + 7].copy_from_slice(&16_000_u16.to_be_bytes());
     jpeg[sof + 7..sof + 9].copy_from_slice(&24_000_u16.to_be_bytes());
@@ -590,7 +595,8 @@ fn a_large_native_extent_uses_bands_even_with_an_unrestricted_opener() {
     assert!(bounded.is_region_indexed(Plane::Image));
     assert!(!bounded.has_pending_overview(Plane::Image));
     assert!(unrestricted.has_pending_overview(Plane::Image));
-    assert_eq!(scratch(&unrestricted) - scratch(&bounded), 3000 * 2000 * 3);
+    assert_eq!(scratch(&unrestricted), scratch(&bounded));
+    assert_eq!(unrestricted.overview_grid(Plane::Image), eighth);
 }
 
 fn gray_jpeg() -> Vec<u8> {
@@ -626,51 +632,28 @@ fn jpeg_overview_cap_includes_exactly_32_mib() {
         );
         let admitted = asset.open_for_regions(None, |_| true).unwrap();
         let bounded = asset.open_for_regions(None, |n| n < CAP).unwrap();
-        let scratch = |s: &hayro_interpret::ImageSource| {
-            s.request_scratch(Plane::Image, (1, 1)).unwrap()([0, 0, 1, 1])
-        };
         assert!(admitted.is_region_indexed(Plane::Image));
         assert!(bounded.is_region_indexed(Plane::Image));
         assert_eq!(admitted.has_pending_overview(Plane::Image), bytes == CAP);
         assert!(!bounded.has_pending_overview(Plane::Image));
-        assert_eq!(
-            scratch(&admitted) - scratch(&bounded),
-            if bytes == CAP { bytes } else { 0 }
-        );
     }
 }
 
 #[test]
-fn jpeg_image_and_mask_share_an_inclusive_overview_budget() {
-    let jpeg = gray_jpeg();
-    let single = asset(GRAY_JPEG_DICT, &jpeg);
-    let pair = separate_gray_jpegs(&jpeg);
-    let budget = |asset: &hayro_interpret::ImageAsset, regions| {
-        let quoted = std::cell::Cell::new(0);
-        let fits = |n| {
-            quoted.set(quoted.get().max(n));
-            true
-        };
-        if regions {
-            asset.open_for_regions(None, fits)
-        } else {
-            asset.open_with_budget(None, fits)
-        }
-        .unwrap();
-        quoted.get()
-    };
-    let exact = budget(&pair, false) + 2 * (budget(&single, true) - budget(&single, false));
-    let admitted = pair.open_for_regions(None, |n| n <= exact).unwrap();
-    let denied = pair.open_for_regions(None, |n| n < exact).unwrap();
+fn each_plane_has_an_independent_coarse_overview() {
+    let pair = separate_gray_jpegs(&gray_jpeg());
+    let mut source = pair.open_for_regions(None, |_| true).unwrap();
     for plane in [Plane::Image, Plane::Mask] {
-        assert!(admitted.is_region_indexed(plane));
-        assert!(denied.is_region_indexed(plane));
-        assert!(admitted.has_pending_overview(plane));
-        assert!(!denied.has_pending_overview(plane));
-        let scratch = |s: &hayro_interpret::ImageSource| {
-            s.request_scratch(plane, (1, 1)).unwrap()([0, 0, 1, 1])
-        };
-        assert_eq!(scratch(&admitted) - scratch(&denied), 8 * 8);
+        assert_eq!(source.overview_grid(plane), Some((1, 1)));
+        let (part, overview) = source
+            .request_with_overview(&ImageRequest {
+                plane,
+                ..jpeg_request((8, 8), [2, 3, 4, 5])
+            })
+            .unwrap();
+        assert_eq!(part.data, [128; 4]);
+        assert_eq!(overview.unwrap().data, [128]);
+        assert_eq!(source.overview_grid(plane), None);
     }
 }
 
@@ -684,7 +667,7 @@ fn mask_decode_failure_preserves_image_overview_admission() {
     );
     let full = jpeg_request((1, 1), [0, 0, 1, 1]);
     let expected = asset.open(None).unwrap().request(&full).unwrap().data;
-    let frame_bytes = 1024 * 1025 * 3;
+    let overview_grid = (128, 129);
     let [pending, spent] = [false, true].map(|consume| {
         let mut source = asset.open_for_regions(None, |_| true).unwrap();
         if consume {
@@ -700,19 +683,21 @@ fn mask_decode_failure_preserves_image_overview_admission() {
         ));
         assert!(source.is_region_indexed(Plane::Image));
         assert_eq!(source.has_pending_overview(Plane::Image), !consume);
-        let scratch = source.request_scratch(full.plane, full.grid).unwrap()(full.window);
-        let (region, used) = allocations::measure(|| source.request(&full).unwrap());
+        let scratch = source
+            .request_with_overview_scratch(full.plane, full.grid)
+            .unwrap()(full.window);
+        let ((region, overview), used) =
+            allocations::measure(|| source.request_with_overview(&full).unwrap());
         assert_eq!(region.data, expected);
-        if consume {
-            assert!(used.largest < frame_bytes, "{used:?}");
-        } else {
-            assert_eq!(used.largest, frame_bytes);
-        }
+        assert_eq!(
+            overview.map(|r| r.grid),
+            (!consume).then_some(overview_grid)
+        );
         assert!(used.peak <= scratch, "{used:?} > {scratch}");
         assert!(!source.has_pending_overview(Plane::Image));
         scratch
     });
-    assert_eq!(pending - spent, frame_bytes);
+    assert!(pending >= spent + (overview_grid.0 * overview_grid.1 * 3) as usize);
 }
 
 #[test]
@@ -763,20 +748,45 @@ fn cold_crop_validates_entropy_and_container_extent() {
         .unwrap();
     let mut corrupt = jpeg.clone();
     corrupt.drain(previous + 2..rst);
+    let open = |bytes: &[u8]| {
+        asset(
+            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            bytes,
+        )
+    };
+    let mut wrong_marker = jpeg.clone();
+    wrong_marker[rst + 1] ^= 1;
     let mut junk = jpeg.clone();
     junk.push(b'X');
-    for data in [corrupt, junk] {
-        let asset = asset(
-            "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
-            &data,
-        );
+    let mut broken_segment = jpeg.clone();
+    let eoi = broken_segment
+        .windows(2)
+        .rposition(|b| b == [0xff, 0xd9])
+        .unwrap();
+    broken_segment.splice(eoi..eoi, [0xff, 0xe1, 0xff, 0xff]);
+    for invalid in [wrong_marker, junk, broken_segment] {
+        assert!(matches!(
+            open(&invalid).open_for_regions(None, |_| true),
+            Err(hayro_interpret::RequestError::Failed)
+        ));
+    }
+    let mut no_restarts = baseline(0, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let mut trailing = no_restarts.clone();
+    trailing.push(b'X');
+    no_restarts.truncate(no_restarts.len() * 3 / 4);
+    no_restarts.extend_from_slice(&[0xff, 0xd9]);
+    for bytes in [no_restarts, trailing, corrupt] {
+        let asset = open(&bytes);
         let mut source = asset.open_for_regions(None, |_| true).unwrap();
-        for window in [[0, 0, 1, 1], [0, 0, 547, 99]] {
-            assert!(matches!(
-                source.request(&jpeg_request((547, 99), window)),
-                Err(hayro_interpret::RequestError::Failed)
-            ));
-        }
+        let crop = jpeg_request((547, 99), [0, 0, 1, 1]);
+        let first = source.request(&crop).unwrap();
+        assert!(first.mcus_decoded < 35 * 7);
+        let mut sequential = asset.open_with_budget(None, |_| true).unwrap();
+        assert_eq!(first.data, sequential.request(&crop).unwrap().data);
+        assert!(matches!(
+            source.request(&jpeg_request((547, 99), [0, 0, 547, 99])),
+            Err(hayro_interpret::RequestError::Failed)
+        ));
     }
 }
 
@@ -810,27 +820,63 @@ fn unsupported_index_keeps_sequential_samples() {
     }
 }
 
+fn add_trailing_exif(jpeg: &mut Vec<u8>) {
+    let mut exif = b"\xff\xe1\xc0\x08Exif\0\0".to_vec();
+    exif.resize(exif.len() + 0xc000, 0);
+    let eoi = jpeg.windows(2).rposition(|b| b == [0xff, 0xd9]).unwrap();
+    jpeg.splice(eoi..eoi, exif);
+}
+
 #[test]
-fn indexed_checkpoint_includes_metadata_after_the_scan() {
-    let jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
+fn restart_index_skips_trailing_metadata_during_open() {
+    let mut jpeg = baseline(7, jpeg_encoder::SamplingFactor::R_4_2_0);
     let checkpoint = |data: &[u8]| {
         let asset = asset(
             "/Width 547 /Height 99 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
             data,
         );
-        let mut source = asset.open_for_regions(None, |_| true).unwrap();
-        source
-            .request(&jpeg_request((547, 99), [0, 0, 1, 1]))
-            .unwrap();
-        source.checkpoint_bytes()
+        let (source, used) =
+            allocations::measure(|| asset.open_for_regions(None, |_| true).unwrap());
+        assert!(source.is_region_indexed(Plane::Image));
+        (source.checkpoint_bytes(), used.peak)
     };
     let original = checkpoint(&jpeg);
-    let mut tagged = jpeg.clone();
-    let eoi = tagged.windows(2).rposition(|b| b == [0xff, 0xd9]).unwrap();
-    let mut app1 = b"\xff\xe1\xc0\x08Exif\0\0".to_vec();
-    app1.resize(app1.len() + 0xc000, 0);
-    tagged.splice(eoi..eoi, app1);
-    assert!(checkpoint(&tagged) >= original + 0xc000);
+    add_trailing_exif(&mut jpeg);
+    assert_eq!(checkpoint(&jpeg), original);
+}
+
+#[test]
+fn finishing_a_sparse_index_skips_metadata_and_budgets_coding_tables() {
+    fn finish(jpeg: &[u8]) -> usize {
+        let asset = asset(GRAY_JPEG_DICT, jpeg);
+        let (mut source, opened) =
+            allocations::measure(|| asset.open_for_regions(None, |_| true).unwrap());
+        let req = jpeg_request((8, 8), [0, 0, 1, 1]);
+        let scratch = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
+        let ((), used) =
+            allocations::measure(|| assert_eq!(source.request(&req).unwrap().data, [128]));
+        assert!(used.peak <= scratch, "actual {used:?}, quoted {scratch}");
+        assert!(
+            opened.held + used.held <= source.checkpoint_bytes(),
+            "opened {opened:?}, read {used:?}, retained {}",
+            source.checkpoint_bytes()
+        );
+        used.peak
+    }
+
+    let mut jpeg = gray_jpeg();
+    let original = finish(&jpeg);
+    add_trailing_exif(&mut jpeg);
+    assert_eq!(finish(&jpeg), original);
+    let dht = jpeg.windows(2).position(|m| m == [0xff, 0xc4]).unwrap();
+    let len = usize::from(u16::from_be_bytes([jpeg[dht + 2], jpeg[dht + 3]]));
+    let table = jpeg[dht + 4..dht + 2 + len].to_vec();
+    let data = table.repeat(usize::from(u16::MAX - 2) / table.len());
+    let mut segment = vec![0xff, 0xc4];
+    segment.extend_from_slice(&((data.len() + 2) as u16).to_be_bytes());
+    segment.extend_from_slice(&data);
+    jpeg.splice(jpeg.len() - 2..jpeg.len() - 2, segment);
+    finish(&jpeg);
 }
 
 #[test]
@@ -866,63 +912,69 @@ fn jpeg_crop_workspace_and_checkpoint_cover_their_allocations() {
 
 #[test]
 fn borrowed_cancellation_during_validation_and_region_decode_allows_retry() {
-    let data = encoded_baseline(1024, 1025, 7, jpeg_encoder::SamplingFactor::R_4_2_0);
-    let asset = asset(
-        "/Width 1024 /Height 1025 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
-        &data,
-    );
-    let mut source = asset.open_for_regions(None, |_| true).unwrap();
-    let token = source.cancel_token().unwrap();
-    let crop = jpeg_request((1024, 1025), [1000, 1000, 1001, 1001]);
-    assert!(source.has_pending_overview(Plane::Image));
-    let calls = std::cell::Cell::new(0);
-    let poll = || {
-        calls.set(calls.get() + 1);
-        calls.get() >= 4
-    };
-    assert!(matches!(
-        source.request(&ImageRequest {
-            cancel: Some(&poll),
-            ..crop
-        }),
-        Err(hayro_interpret::RequestError::Cancelled)
-    ));
-    assert!(source.is_region_indexed(Plane::Image));
-    assert!(source.has_pending_overview(Plane::Image));
-    assert!(!source.is_region_indexed(Plane::Mask));
-    assert!(!source.has_pending_overview(Plane::Mask));
-    assert!(!source.retarget_jpeg(None));
-    assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
-    let req = jpeg_request((1, 1), [0, 0, 1, 1]);
-    let scratch = source.request_scratch(req.plane, req.grid).unwrap()(req.window);
-    let frame_bytes = 1024 * 1025 * 3;
-    let (retry, used) = allocations::measure(|| source.request(&req).unwrap());
-    assert_eq!(used.largest, frame_bytes);
-    assert!(used.peak <= scratch, "{used:?} > {scratch}");
-    assert_eq!(
-        retry.data,
-        asset.open(None).unwrap().request(&req).unwrap().data
-    );
-    assert!(source.is_region_indexed(Plane::Image));
-    assert!(!source.has_pending_overview(Plane::Image));
-    let grid = (128, 129);
-    assert!(source.retarget_jpeg(Some(grid)));
-    let full = jpeg_request(grid, [0, 0, grid.0, grid.1]);
-    calls.set(0);
-    assert!(matches!(
-        source.request(&ImageRequest {
-            cancel: Some(&poll),
-            ..full
-        }),
-        Err(hayro_interpret::RequestError::Cancelled)
-    ));
-    assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(source.is_region_indexed(Plane::Image));
-    assert!(!source.has_pending_overview(Plane::Image));
-    assert_eq!(
-        source.request(&full).unwrap().data,
-        asset.open(Some(grid)).unwrap().request(&full).unwrap().data
-    );
+    for interval in [0, 7] {
+        let data = encoded_baseline(1024, 1025, interval, jpeg_encoder::SamplingFactor::R_4_2_0);
+        let asset = asset(
+            "/Width 1024 /Height 1025 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+            &data,
+        );
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        let token = source.cancel_token().unwrap();
+        let crop = jpeg_request((1024, 1025), [1000, 1000, 1001, 1001]);
+        assert!(source.has_pending_overview(Plane::Image));
+        let calls = std::cell::Cell::new(0);
+        let poll = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 4
+        };
+        assert!(matches!(
+            source.request(&ImageRequest {
+                cancel: Some(&poll),
+                ..crop
+            }),
+            Err(hayro_interpret::RequestError::Cancelled)
+        ));
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(source.has_pending_overview(Plane::Image));
+        assert!(!source.is_region_indexed(Plane::Mask));
+        assert!(!source.has_pending_overview(Plane::Mask));
+        assert!(source.retarget_jpeg(None));
+        assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+        let req = jpeg_request((1, 1), [0, 0, 1, 1]);
+        let scratch = source
+            .request_with_overview_scratch(req.plane, req.grid)
+            .unwrap()(req.window);
+        let frame_bytes = 1024 * 1025 * 3;
+        let ((retry, overview), used) =
+            allocations::measure(|| source.request_with_overview(&req).unwrap());
+        assert_eq!(overview.unwrap().data.len(), frame_bytes);
+        assert_eq!(used.largest, frame_bytes);
+        assert!(used.peak <= scratch, "{used:?} > {scratch}");
+        assert_eq!(
+            retry.data,
+            asset.open(None).unwrap().request(&req).unwrap().data
+        );
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(!source.has_pending_overview(Plane::Image));
+        let grid = (128, 129);
+        assert!(source.retarget_jpeg(Some(grid)));
+        let full = jpeg_request(grid, [0, 0, grid.0, grid.1]);
+        calls.set(0);
+        assert!(matches!(
+            source.request(&ImageRequest {
+                cancel: Some(&poll),
+                ..full
+            }),
+            Err(hayro_interpret::RequestError::Cancelled)
+        ));
+        assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(source.is_region_indexed(Plane::Image));
+        assert!(!source.has_pending_overview(Plane::Image));
+        assert_eq!(
+            source.request(&full).unwrap().data,
+            asset.open(Some(grid)).unwrap().request(&full).unwrap().data
+        );
+    }
 }
 
 #[test]
@@ -969,5 +1021,131 @@ fn cancelled_index_build_and_retargeted_crop_can_be_retried() {
         let sequential = asset.open(Some(grid)).unwrap().request(&req).unwrap();
         assert_eq!(region.data, sequential.data);
         assert!(source.retarget_jpeg(None));
+    }
+}
+
+#[test]
+fn wide_icc_grayscale_feeds_two_exact_grids_in_one_mcu_traversal() {
+    let (width, height) = (14_043_u16, 43_u16);
+    let pixels: Vec<_> = (0..usize::from(width) * usize::from(height))
+        .map(|i| (i ^ (i / 173)) as u8)
+        .collect();
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 81)
+        .encode(&pixels, width, height, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.6)
+        .encode()
+        .unwrap();
+    let image = |height, bytes: &[u8]| {
+        from_objects(vec![
+            common::stream("", b"/I Do"),
+            common::stream(
+                &format!(
+                    "/Subtype /Image /ColorSpace [/ICCBased 6 0 R] /Width {width} /Height {height} /BPC 8 /Filter /DCTDecode"
+                ),
+                bytes,
+            ),
+            common::stream("/N 1", &profile),
+        ])
+    };
+    let asset = image(height, &jpeg);
+    let mut tall = jpeg;
+    let sof = tall.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    tall[sof + 5..sof + 7].copy_from_slice(&9933_u16.to_be_bytes());
+    let large = image(9933, &tall)
+        .open_for_regions(Some((256, 256)), |n| n <= 32 << 20)
+        .unwrap();
+    assert_eq!(large.overview_grid(Plane::Image), Some((1756, 1242)));
+    let mut source = asset.open_for_regions(Some((1, 1)), |_| true).unwrap();
+    let primary = jpeg_request((256, 11), [4, 1, 251, 10]);
+    let coarse = (u32::from(width).div_ceil(8), u32::from(height).div_ceil(8));
+    assert!(source.retarget_jpeg(Some(primary.grid)));
+    assert_eq!(source.layout().image.width, u32::from(width));
+    assert_eq!(source.overview_grid(Plane::Image), Some(coarse));
+    let scratch = source
+        .request_with_overview_scratch(Plane::Image, primary.grid)
+        .unwrap()(primary.window);
+    let ((actual, overview), used) =
+        allocations::measure(|| source.request_with_overview(&primary).unwrap());
+    assert!(used.peak <= scratch, "{used:?} > {scratch}");
+    let expected_work = usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+    assert_eq!(actual.mcus_decoded, expected_work);
+    for (req, region) in [
+        (primary, actual),
+        (
+            jpeg_request(coarse, [0, 0, coarse.0, coarse.1]),
+            overview.unwrap(),
+        ),
+    ] {
+        let exact = asset
+            .open_with_budget(None, |_| true)
+            .unwrap()
+            .request(&req)
+            .unwrap();
+        assert_eq!(region.data, exact.data);
+        assert_eq!(region.format, exact.format);
+        assert_eq!(region.to_image, exact.to_image);
+    }
+    assert!(source.retarget_jpeg(None));
+    assert!(!source.has_pending_overview(Plane::Image));
+}
+
+#[test]
+fn wide_subsampled_stripes_visit_each_mcu_once() {
+    let (w, h) = (14043, 53);
+    let jpeg = encoded_baseline(w, h, 7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = asset(
+        &format!("/Width {w} /Height {h} /CS /DeviceRGB /BPC 8 /Filter /DCTDecode"),
+        &jpeg,
+    );
+    let req = jpeg_request((103, 7), [0, 0, 103, 7]);
+    let result = asset
+        .open_for_regions(None, |_| true)
+        .unwrap()
+        .request(&req)
+        .unwrap();
+    assert_eq!(
+        result.mcus_decoded,
+        usize::from(w.div_ceil(16)) * usize::from(h.div_ceil(16))
+    );
+    assert_eq!(
+        result.data,
+        asset.open(None).unwrap().request(&req).unwrap().data
+    );
+}
+
+#[test]
+fn folded_jpeg_planes_keep_their_sample_operations_across_hints() {
+    let (w, h) = (987_u16, 53_u16);
+    let gray: Vec<_> = (0..usize::from(w) * usize::from(h))
+        .map(|i| (i * 37) as u8)
+        .collect();
+    let mut mask = Vec::new();
+    jpeg_encoder::Encoder::new(&mut mask, 77)
+        .encode(&gray, w, h, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    let color = encoded_baseline(w, h, 3, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = image_asset(
+        &format!(
+            "/Width {w} /Height {h} /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 6 0 R /Decode [1 0 0 1 1 0]"
+        ),
+        &color,
+        Some((
+            &format!("/Width {w} /Height {h} /BPC 8 /Filter /DCTDecode /Matte [1 0.5 0]"),
+            &mask,
+        )),
+    );
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    assert!(source.layout().mask.is_none());
+    for grid in [(123, 9), (u32::from(w), u32::from(h))] {
+        assert!(source.retarget_jpeg(Some(grid)));
+        let req = jpeg_request(grid, [2, 3, grid.0 - 1, grid.1]);
+        let bound = source.request_scratch(req.plane, grid).unwrap()(req.window);
+        let (region, used) = allocations::measure(|| source.request(&req).unwrap());
+        assert!(used.peak <= bound, "{used:?} > {bound}");
+        let expected = asset.open(None).unwrap().request(&req).unwrap();
+        assert_eq!(region.data, expected.data);
+        assert!(region.mcus_decoded > 0);
     }
 }

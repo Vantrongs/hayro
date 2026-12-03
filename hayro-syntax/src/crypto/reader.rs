@@ -86,6 +86,23 @@ impl<'a> DecryptedReader<'a> {
         !matches!(self.cipher, Cipher::Rc4(_))
     }
 
+    /// Number of decrypted bytes left in the stream.
+    pub fn remaining(&self) -> usize {
+        self.end - self.pos
+    }
+
+    /// Reads a block, borrowing plain source bytes or decrypting into the supplied buffer.
+    pub fn read_block<'b>(&'b mut self, buffer: &'b mut [u8]) -> &'b [u8] {
+        if matches!(self.cipher, Cipher::Plain) {
+            let start = self.pos;
+            self.pos += self.remaining().min(buffer.len());
+            &self.data[start..self.pos]
+        } else {
+            let n = self.read(buffer);
+            &buffer[..n]
+        }
+    }
+
     /// Reads the next decrypted bytes.
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.end - self.pos);
@@ -167,11 +184,14 @@ mod tests {
                 let moved = cursor.skip(start);
                 assert_eq!(moved, start.min(expected.len()));
                 let mut buf = [0; 37];
-                let n = cursor.read(&mut buf);
-                assert_eq!(
-                    &buf[..n],
-                    &expected[moved..(moved + 37).min(expected.len())]
-                );
+                assert_eq!(cursor.remaining(), expected.len() - moved);
+                let mut at = moved;
+                for block in expected[moved..].chunks(buf.len()) {
+                    assert_eq!(cursor.read_block(&mut buf), block);
+                    at += block.len();
+                    assert_eq!(cursor.remaining(), expected.len() - at);
+                }
+                assert!(cursor.read_block(&mut buf).is_empty());
             }
         }
     }

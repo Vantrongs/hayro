@@ -1,4 +1,4 @@
-use crate::{ExtractionContext, ExtractionError};
+use crate::{Candidates, ExtractionContext, ExtractionError};
 use hayro_syntax::Filter;
 use hayro_syntax::hash;
 use hayro_syntax::object;
@@ -6,12 +6,14 @@ use hayro_syntax::object::dict::keys::{
     AF, DECODE_PARMS, DP, FILTER, LAST_MODIFIED, LENGTH, METADATA, OPI, PIECE_INFO, PT_DATA, REF,
     STRUCT_PARENT, STRUCT_PARENTS,
 };
+use hayro_syntax::object::stream::DecryptedReader;
 use hayro_syntax::object::{Array, MaybeRef, ObjectIdentifier, Stream, Written};
 use hayro_syntax::object::{Object, dict};
 use pdf_writer::{Chunk, Dict, Finish, NumberToken, Obj, Ref};
-use std::hash::BuildHasher;
+use std::collections::hash_map::Entry;
+use std::convert::Infallible;
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Deref;
-use std::ops::DerefMut;
 use std::sync::LazyLock;
 
 static IGNORE_KEYS: LazyLock<hash::Set<&'static [u8]>> = LazyLock::new(|| {
@@ -49,51 +51,107 @@ fn first_target(source: object::ObjRef, ctx: &mut ExtractionContext<'_>) -> Opti
     let id = ObjectIdentifier::new(source.obj_number, source.gen_number);
     let object = pdf.xref().get::<Object<'_>>(id)?;
     if let Object::Stream(stream) = &object
-        && !refers(stream.dict())
+        && !refers(stream.dict(), STREAM_KEYS)
     {
-        let data = match stream.try_raw_data() {
-            Ok(data) => data,
-            Err(failure) => {
-                ctx.fail(ExtractionError::StreamData(source, failure));
-                return None;
+        return match share_stream(source, stream, ctx) {
+            Ok(copy) => Some(copy),
+            Err(error) => {
+                ctx.fail(error);
+                None
             }
         };
-        let mut scratch = Chunk::new();
-        let mut dict = scratch.indirect(Ref::new(1)).dict();
-        write_stream_dict(stream, &mut dict, ctx, &[]);
-        dict.finish();
-        // Hashed with the map's random keys, as the key it is part of is.
-        let hashed = ctx.shared_streams.hasher().hash_one(&*data);
-        let key = (scratch.as_bytes().to_vec(), data.len(), hashed);
-        let copy = match ctx.shared_streams.get(&key) {
-            Some((other, copy)) => {
-                // One comparison for each stream, however many a file makes hash
-                // alike: one whose data differ is copied on its own.
-                let other = pdf.xref().get::<Stream<'_>>((*other).into());
-                if other.and_then(|o| o.try_raw_data().ok()).as_deref() == Some(&*data) {
-                    return Some(*copy);
-                }
-                ctx.new_ref()
-            }
-            None => {
-                let copy = ctx.new_ref();
-                ctx.shared_streams.insert(key, (source, copy));
-                copy
-            }
-        };
-        ctx.to_copy.push((source, copy, ctx.page));
-        return Some(copy);
     }
     let copy = ctx.new_ref();
     ctx.to_copy.push((source, copy, ctx.page));
     Some(copy)
 }
 
-fn refers(dict: &dict::Dict<'_>) -> bool {
+fn share_stream(
+    source: object::ObjRef,
+    stream: &Stream<'_>,
+    ctx: &mut ExtractionContext<'_>,
+) -> Result<Ref, ExtractionError> {
+    let reader = stream
+        .decrypted_reader()
+        .map_err(|e| ExtractionError::StreamData(source, e))?;
+    let pdf = ctx.pdf;
+    let open = |id: object::ObjRef| {
+        pdf.xref()
+            .get::<Stream<'_>>(id.into())
+            .ok_or(ExtractionError::Unreadable(id))?
+            .decrypted_reader()
+            .map_err(|e| ExtractionError::StreamData(id, e))
+    };
+    let mut scratch = Chunk::new();
+    let mut dict = scratch.indirect(Ref::new(1)).dict();
+    let Ok(()) = stream_entries(stream, &mut dict, ctx, &[]);
+    dict.finish();
+    let state = ctx.shared_streams.hasher().clone();
+    let group = ctx
+        .shared_streams
+        .entry((scratch.as_bytes().to_vec(), reader.remaining()));
+    let copy = match group {
+        Entry::Vacant(slot) => {
+            let copy = (ctx.new_ref)();
+            slot.insert(Candidates::First((source, copy)));
+            copy
+        }
+        Entry::Occupied(slot) => {
+            let group = slot.into_mut();
+            if let Candidates::First(first) = *group {
+                let mut hashes = hash::Map::default();
+                hashes.insert(fingerprint(open(first.0)?, &state), first);
+                *group = Candidates::Fingerprints(hashes);
+            }
+            let Candidates::Fingerprints(hashes) = group else {
+                unreachable!()
+            };
+            match hashes.entry(fingerprint(reader, &state)) {
+                Entry::Vacant(entry) => {
+                    let copy = (ctx.new_ref)();
+                    entry.insert((source, copy));
+                    copy
+                }
+                Entry::Occupied(entry) => {
+                    let (other, copy) = *entry.get();
+                    if same_bytes(open(other)?, open(source)?) {
+                        return Ok(copy);
+                    }
+                    (ctx.new_ref)()
+                }
+            }
+        }
+    };
+    ctx.to_copy.push((source, copy, ctx.page));
+    Ok(copy)
+}
+
+pub(crate) const BLOCK: usize = 8 << 10;
+
+fn fingerprint(mut reader: DecryptedReader<'_>, state: &hash::State) -> u64 {
+    let mut hasher = state.build_hasher();
+    let mut block = [0; BLOCK];
+    while reader.remaining() != 0 {
+        hasher.write(reader.read_block(&mut block));
+    }
+    Hasher::finish(&hasher)
+}
+
+fn same_bytes(mut a: DecryptedReader<'_>, mut b: DecryptedReader<'_>) -> bool {
+    let (mut left, mut right) = ([0; BLOCK], [0; BLOCK]);
+    while a.remaining() != 0 {
+        if a.read_block(&mut left) != b.read_block(&mut right) {
+            return false;
+        }
+    }
+    b.remaining() == 0
+}
+
+fn refers(dict: &dict::Dict<'_>, skip: &[&[u8]]) -> bool {
     fn object_refers(object: &MaybeRef<Object<'_>>) -> bool {
         match object {
             MaybeRef::Ref(_) => true,
-            MaybeRef::NotRef(Object::Dict(dict)) => refers(dict),
+            MaybeRef::NotRef(Object::Dict(dict)) => refers(dict, &[]),
             MaybeRef::NotRef(Object::Array(array)) => array.raw_iter().any(|o| object_refers(&o)),
             MaybeRef::NotRef(_) => false,
         }
@@ -101,7 +159,7 @@ fn refers(dict: &dict::Dict<'_>) -> bool {
 
     dict.entries().any(|(name, value)| {
         !IGNORE_KEYS.contains(name.deref())
-            && !STREAM_KEYS.contains(&name.deref())
+            && !skip.contains(&name.deref())
             && object_refers(&value)
     })
 }
@@ -116,87 +174,85 @@ pub(crate) fn write(value: &Written<'_>, obj: Obj<'_>, ctx: &mut ExtractionConte
         ),
         Written::String(s) => obj.primitive(pdf_writer::Str(s.as_ref())),
         Written::Name(n) => obj.primitive(pdf_writer::Name(n.deref())),
-        Written::Dict(d) => write_dict(d, &mut obj.dict(), ctx, &[]),
+        Written::Dict(d) => {
+            let Ok(()) = write_dict(d, &mut obj.dict(), ctx, &[]);
+        }
         Written::Array(a) => {
             let mut out = obj.array();
             for item in a.written() {
                 write(&item, out.push(), ctx);
             }
         }
-        // A stream is an object of its own (`write_indirect`): a dictionary in
-        // another object followed by `stream` is read as a dictionary.
+        // Only indirect objects can be streams.
         Written::Stream(_) => unreachable!(),
     }
 }
 
 pub(crate) const STREAM_KEYS: &[&[u8]] = &[LENGTH];
 
-pub(crate) fn write_dict(
-    hayro_dict: &dict::Dict<'_>,
-    pdf_dict: &mut Dict<'_>,
-    ctx: &mut ExtractionContext<'_>,
-    skip: &[&[u8]],
-) {
-    for (name, val) in hayro_dict.written() {
-        if !IGNORE_KEYS.contains(name.deref()) && !skip.contains(&name.deref()) {
-            write(&val, pdf_dict.insert(pdf_writer::Name(name.deref())), ctx);
-        }
+pub(crate) trait Entries {
+    type Error;
+    fn entry(&mut self, name: pdf_writer::Name<'_>) -> Result<Obj<'_>, Self::Error>;
+}
+
+impl Entries for Dict<'_> {
+    type Error = Infallible;
+    fn entry(&mut self, name: pdf_writer::Name<'_>) -> Result<Obj<'_>, Infallible> {
+        Ok(self.insert(name))
     }
 }
 
-pub(crate) fn write_indirect(
-    value: &Written<'_>,
-    chunk: &mut Chunk,
-    id: Ref,
-    ctx: &mut ExtractionContext<'_>,
-) {
-    let Written::Stream(stream) = value else {
-        write(value, chunk.indirect(id), ctx);
-        return;
-    };
-    let data = match stream.try_raw_data() {
-        Ok(data) => data,
-        Err(failure) => {
-            let id = stream.obj_id();
-            ctx.fail(ExtractionError::StreamData(id.into(), failure));
-            return;
-        }
-    };
-    let mut obj = chunk.stream(id, &data);
-    write_stream_dict(stream, obj.deref_mut(), ctx, &[]);
+impl Entries for pdf_writer::StreamDict<'_> {
+    type Error = std::io::Error;
+    fn entry(&mut self, name: pdf_writer::Name<'_>) -> std::io::Result<Obj<'_>> {
+        self.insert(name)
+    }
 }
 
-pub(crate) fn write_stream_dict(
-    stream: &Stream<'_>,
-    pdf_dict: &mut Dict<'_>,
+fn write_dict<D: Entries>(
+    hayro_dict: &dict::Dict<'_>,
+    pdf_dict: &mut D,
     ctx: &mut ExtractionContext<'_>,
     skip: &[&[u8]],
-) {
+) -> Result<(), D::Error> {
+    for (name, val) in hayro_dict.written() {
+        if !IGNORE_KEYS.contains(name.deref()) && !skip.contains(&name.deref()) {
+            write(&val, pdf_dict.entry(pdf_writer::Name(name.deref()))?, ctx);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn stream_entries<D: Entries>(
+    stream: &Stream<'_>,
+    pdf_dict: &mut D,
+    ctx: &mut ExtractionContext<'_>,
+    skip: &[&[u8]],
+) -> Result<(), D::Error> {
     let hayro_dict = stream.dict();
     let filters = stream.filter_entries();
     let mut skipped = STREAM_KEYS.to_vec();
     skipped.extend_from_slice(skip);
     if !filters.applied().any(|(f, _)| f == Filter::Crypt) {
-        write_dict(hayro_dict, pdf_dict, ctx, &skipped);
-        return;
+        return write_dict(hayro_dict, pdf_dict, ctx, &skipped);
     }
     skipped.extend_from_slice(&[filters.key, FILTER, DECODE_PARMS, DP]);
-    write_dict(hayro_dict, pdf_dict, ctx, &skipped);
+    write_dict(hayro_dict, pdf_dict, ctx, &skipped)?;
     let kept = || {
         filters
             .entries()
             .filter(|e| e.filter != Some(Filter::Crypt))
     };
     if kept().next().is_none() {
-        return;
+        return Ok(());
     }
-    let mut out = pdf_dict.insert(pdf_writer::Name(FILTER)).array();
+    let mut out = pdf_dict.entry(pdf_writer::Name(FILTER))?.array();
     for entry in kept() {
         write(&entry.written, out.push(), ctx);
     }
     out.finish();
     if let Some(params) = hayro_dict.get::<Array<'_>>(DP) {
-        let mut out = pdf_dict.insert(pdf_writer::Name(DP)).array();
+        let mut out = pdf_dict.entry(pdf_writer::Name(DP))?.array();
         for (entry, param) in filters.entries().zip(params.written()) {
             if entry.filter != Some(Filter::Crypt) {
                 write(&param, out.push(), ctx);
@@ -204,7 +260,7 @@ pub(crate) fn write_stream_dict(
         }
     }
     if kept().any(|e| e.params_written.is_some()) {
-        let mut out = pdf_dict.insert(pdf_writer::Name(DECODE_PARMS)).array();
+        let mut out = pdf_dict.entry(pdf_writer::Name(DECODE_PARMS))?.array();
         for entry in kept() {
             match &entry.params_written {
                 Some(params) => write(params, out.push(), ctx),
@@ -214,4 +270,5 @@ pub(crate) fn write_stream_dict(
             }
         }
     }
+    Ok(())
 }

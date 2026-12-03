@@ -1315,3 +1315,124 @@ fn repeated_content_references_read_the_padded_body_once() {
     );
     work(32, 4096, true);
 }
+
+#[test]
+fn streaming_preserves_encrypted_appearances_shared_fonts_and_optional_content() {
+    use rc4::Part::{Object, StreamWith};
+    let font: Vec<_> = (0_usize..131_089).map(|i| (i ^ (i / 99)) as u8).collect();
+    let mut other = font.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let source = Pdf::new(rc4::file(&[
+        Object("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [9 0 R] /D << /OFF [9 0 R] >> >> >>",b""),
+        Object("<< /Type /Pages /Kids [3 0 R] /Count 1 >>",b""),
+        Object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 40] /Annots [4 0 R] /Resources << /Font << /F 10 0 R >> >> >>",b""),
+        Object("<< /Type /Annot /Subtype /Stamp /Rect [0 0 50 50] /AP << /N 5 0 R >> >>",b""),
+        StreamWith("/OC 9 0 R", b"BT /F 9 Tf (stamp) Tj ET"),
+        StreamWith("/Length1 131089", &font),
+        StreamWith("/Length1 131089", &font),
+        StreamWith("/Length1 131089", &other),
+        Object("<< /Type /OCG /Name STRING >>",b"layer"),
+        Object("<< /Type /Font /A 6 0 R /B 7 0 R /C 8 0 R >>",b""),
+    ], &[])).unwrap();
+    let mut out = pdf_writer::StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+    let mut next = Ref::new(1);
+    let catalog = next.bump();
+    let result = hayro_write::extract_streaming(
+        &source,
+        Box::new(|| next.bump()),
+        ChunkSettings::default(),
+        &[
+            ExtractionQuery::new_form(ObjRef::new(5, 0), 0, AT),
+            ExtractionQuery::new_page(0),
+        ],
+        &mut out,
+    )
+    .unwrap();
+    let mut top = pdf_writer::Chunk::new();
+    top.pages(result.page_tree_parent_ref)
+        .kids([result.root_refs[1].unwrap()])
+        .count(1);
+    result.write_catalog(&mut top.indirect(catalog).start());
+    out.write_chunk(&top).unwrap();
+    let copy = Pdf::new(out.finish(catalog, next.bump()).unwrap()).unwrap();
+    let catalog = copy.xref().get::<Dict<'_>>(copy.xref().root_id()).unwrap();
+    let groups = catalog
+        .get::<Dict<'_>>(b"OCProperties")
+        .unwrap()
+        .get::<Array<'_>>(b"OCGs")
+        .unwrap();
+    let group = groups.iter::<Dict<'_>>().next().unwrap();
+    assert_eq!(
+        group
+            .get::<hayro_syntax::object::String<'_>>(b"Name")
+            .unwrap()
+            .as_bytes(),
+        b"layer"
+    );
+    let appearance = get(&copy, result.root_refs[0].unwrap());
+    assert_eq!(
+        appearance.try_raw_data().unwrap().as_ref(),
+        b"BT /F 9 Tf (stamp) Tj ET"
+    );
+    assert_eq!(
+        appearance.dict().get::<[f32; 6]>(b"Matrix"),
+        Some(AT.matrix)
+    );
+    assert!(!appearance.dict().contains_key(b"OC"));
+    let font_dict = appearance
+        .dict()
+        .get::<Dict<'_>>(b"Resources")
+        .unwrap()
+        .get::<Dict<'_>>(b"Font")
+        .unwrap()
+        .get::<Dict<'_>>(b"F")
+        .unwrap();
+    let id = |k| match font_dict.get_written(k).unwrap() {
+        Written::Ref(r) => r,
+        _ => panic!(),
+    };
+    assert_eq!(id(b"A"), id(b"B"));
+    assert_ne!(id(b"A"), id(b"C"));
+    for (name, expected) in [(b"A", font), (b"C", other)] {
+        assert_eq!(
+            font_dict
+                .get::<Stream<'_>>(name)
+                .unwrap()
+                .try_raw_data()
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn streaming_body_io_errors_reach_the_caller_and_prevent_finalization() {
+    struct RejectAppearance;
+    impl std::io::Write for RejectAppearance {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data == b"/Logo Do" {
+                return Err(std::io::Error::other("body rejected"));
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let source = shared_stamp("");
+    let mut output = pdf_writer::StreamingPdf::new(RejectAppearance, 1, 7).unwrap();
+    let mut next = Ref::new(1);
+    let failed = hayro_write::extract_streaming(
+        &source,
+        Box::new(|| next.bump()),
+        ChunkSettings::default(),
+        &[ExtractionQuery::new_form(ObjRef::new(7, 0), 0, AT)],
+        &mut output,
+    );
+    assert!(
+        matches!(failed,Err(hayro_write::ExtractToError::Sink(e)) if e.to_string()=="body rejected")
+    );
+    assert!(output.finish(next.bump(), next.bump()).is_err());
+}

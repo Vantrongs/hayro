@@ -8,7 +8,7 @@ use crate::color::ToLuma;
 use crate::interpret::state::ActiveTransferFunction;
 #[cfg(test)]
 use crate::{WarningSinkFn, cache::Cache};
-use bands::{Bands, NativeLayout};
+use bands::{Bands, NativeLayout, Work};
 use hayro_syntax::object::stream::{DecodeFailure, OwnedStream};
 use kurbo::Affine;
 use std::sync::Arc;
@@ -81,7 +81,7 @@ impl ImageAsset {
         self.open_source(hint, fits, false)
     }
 
-    /// Opens a source for repeated crops, indexing supported JPEGs on their first request.
+    /// Opens a source for repeated crops, indexing supported JPEGs on demand.
     pub fn open_for_regions(
         &self,
         hint: Option<(u32, u32)>,
@@ -114,15 +114,14 @@ impl ImageAsset {
         }) {
             Ok(mut bands) => {
                 if regions {
-                    bands.enable_regions()?;
+                    bands.enable_regions(&fits)?;
                 }
                 return Ok(ImageSource {
                     asset: self.clone(),
                     layout: bands.layout,
-                    allow_overview: [regions && bands.fits_overview(&fits); 2],
+                    overview: bands.overview_grids(&fits),
                     bands: Some(bands),
                     band_budget: band_budget.get(),
-                    regions,
                     hint,
                     retry_scratch: None,
                     token: Some(token),
@@ -173,8 +172,7 @@ impl ImageAsset {
             asset: self.clone(),
             bands: None,
             band_budget: 0,
-            allow_overview: [false; 2],
-            regions,
+            overview: [None; 2],
             hint,
             retry_scratch: None,
             token: None,
@@ -359,9 +357,53 @@ pub struct ImageRegion {
     pub to_image: Affine,
     /// The source rows the request decoded, including those it skipped through.
     pub rows_decoded: u32,
+    /// Entropy MCUs visited by indexed JPEG producers during this request.
+    pub mcus_decoded: usize,
     /// Bytes produced by incremental Flate decoders during this request (zero for
     /// other codecs).
     pub bytes_inflated: u64,
+}
+
+impl ImageRegion {
+    fn from_area(
+        area: Area,
+        plane: PlaneLayout,
+        grid: (u32, u32),
+        w: [u32; 4],
+        work: Work,
+    ) -> Self {
+        let (data, coverage) = area.finish();
+        let (format, data) = match coverage {
+            // The data ended early: rows missing count as transparent.
+            Some(coverage) if !plane.format.has_alpha() => {
+                let c = plane.format.channels();
+                let row = (w[2] - w[0]) as usize;
+                let mut out = Vec::with_capacity(data.len() / c * (c + 1));
+                for (texels, a) in data.chunks_exact(row * c).zip(coverage) {
+                    for texel in texels.chunks_exact(c) {
+                        out.extend_from_slice(texel);
+                        out.push(a);
+                    }
+                }
+                (plane.format.with_alpha(), out)
+            }
+            _ => (plane.format, data),
+        };
+        let to_image = Affine::scale_non_uniform(
+            plane.width as f64 * plane.to_image.0 / grid.0 as f64,
+            plane.height as f64 * plane.to_image.1 / grid.1 as f64,
+        ) * Affine::translate((w[0] as f64, w[1] as f64));
+        Self {
+            format,
+            data,
+            window: w,
+            grid,
+            to_image,
+            rows_decoded: work.rows,
+            mcus_decoded: work.mcus,
+            bytes_inflated: work.inflated,
+        }
+    }
 }
 
 /// Why a request returned no bins.
@@ -393,8 +435,7 @@ pub struct ImageSource {
     asset: ImageAsset,
     bands: Option<Bands>,
     band_budget: usize,
-    allow_overview: [bool; 2],
-    regions: bool,
+    overview: [Option<(u32, u32)>; 2],
     hint: Option<(u32, u32)>,
     retry_scratch: Option<Box<[[Option<NativeLayout>; 2]; 2]>>,
     token: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -422,15 +463,17 @@ impl ImageSource {
         self.plane_layouts(plane)
             .into_iter()
             .flatten()
-            .any(|n| n.index.is_some())
+            .any(|n| n.mcu.is_some())
     }
 
     /// Whether any producer serving the plane can still supply its one-shot full-plane JPEG overview.
     pub fn has_pending_overview(&self, plane: Plane) -> bool {
-        self.plane_layouts(plane)
-            .into_iter()
-            .flatten()
-            .any(|n| n.overview_pending)
+        self.overview_grid(plane).is_some()
+    }
+
+    /// The cacheable grid available alongside the next indexed request for this plane.
+    pub fn overview_grid(&self, plane: Plane) -> Option<(u32, u32)> {
+        self.overview[plane as usize]
     }
 
     /// Bytes retained in decoder checkpoints.
@@ -438,7 +481,7 @@ impl ImageSource {
         self.bands.as_ref().map_or(0, Bands::retained_bytes)
     }
 
-    /// Reuse a validated JPEG index at a new target size, returning false if unavailable.
+    /// Reuses indexed JPEG planes at the target size while preserving fixed sample grids.
     pub fn retarget_jpeg(&mut self, hint: Option<(u32, u32)>) -> bool {
         let Some(bands) = &mut self.bands else {
             return false;
@@ -446,8 +489,10 @@ impl ImageSource {
         if !bands.retarget(&self.asset.0.samples, hint) {
             return false;
         }
+        if self.layout.image != bands.layout.image {
+            self.overview[Plane::Image as usize] = None;
+        }
         self.layout = bands.layout;
-        self.allow_overview = [false; 2];
         self.hint = hint;
         true
     }
@@ -457,6 +502,24 @@ impl ImageSource {
         &self,
         plane: Plane,
         grid: (u32, u32),
+    ) -> Result<impl Fn([u32; 4]) -> usize + use<>, RequestError> {
+        self.size_request(plane, grid, None)
+    }
+
+    /// Sizes a request including the optional full-plane overview.
+    pub fn request_with_overview_scratch(
+        &self,
+        plane: Plane,
+        grid: (u32, u32),
+    ) -> Result<impl Fn([u32; 4]) -> usize + use<>, RequestError> {
+        self.size_request(plane, grid, self.overview_grid(plane))
+    }
+
+    fn size_request(
+        &self,
+        plane: Plane,
+        grid: (u32, u32),
+        overview: Option<(u32, u32)>,
     ) -> Result<impl Fn([u32; 4]) -> usize + use<>, RequestError> {
         let p = *self.layout.plane(plane).ok_or(RequestError::Invalid)?;
         if grid.0 == 0 || grid.1 == 0 || grid.0 > p.width || grid.1 > p.height {
@@ -468,6 +531,28 @@ impl ImageSource {
         } else {
             0
         };
+        let stripe_rows = native
+            .iter()
+            .flatten()
+            .filter_map(|n| n.stripe_rows())
+            .max()
+            .unwrap_or(0);
+        let output_channels = if stripe_rows != 0 || p.format.has_alpha() {
+            p.format.channels()
+        } else {
+            p.format.with_alpha().channels() + p.format.channels()
+        };
+        let area_bytes = move |g, width: usize, height: usize, columns| {
+            Area::scratch_bytes(
+                (p.width, p.height),
+                g,
+                columns,
+                width,
+                height,
+                p.format.channels(),
+            )
+            .saturating_add(width.saturating_mul(height).saturating_mul(output_channels))
+        };
         Ok(move |window: [u32; 4]| {
             if window[0] >= window[2]
                 || window[1] >= window[3]
@@ -476,7 +561,24 @@ impl ImageSource {
             {
                 return usize::MAX;
             }
-            let mapped = crate::area_texels((p.width, p.height), grid, window);
+            let mut mapped = crate::area_texels((p.width, p.height), grid, window);
+            let mut area = area_bytes(
+                grid,
+                (window[2] - window[0]) as usize,
+                (window[3] - window[1]) as usize,
+                (mapped[2] - mapped[0]) as usize,
+            );
+            if let Some(g) = overview
+                && (g, [0, 0, g.0, g.1]) != (grid, window)
+            {
+                area = area.saturating_add(area_bytes(
+                    g,
+                    g.0 as usize,
+                    g.1 as usize,
+                    p.width as usize,
+                ));
+                mapped = [0, 0, p.width, p.height];
+            }
             let decoder = native
                 .iter()
                 .flatten()
@@ -484,23 +586,33 @@ impl ImageSource {
                     sum.saturating_add(n.decoder_bytes(mapped[1]))
                 })
                 .max(reopening);
-            let columns = (mapped[2] - mapped[0]) as usize;
-            let width = (window[2] - window[0]) as usize;
-            let height = (window[3] - window[1]) as usize;
-            let c = p.format.channels();
-            let area = Area::scratch_bytes((p.width, p.height), grid, columns, width, height, c);
-            let output = width.saturating_mul(height).saturating_mul(
-                p.format.with_alpha().channels() + if p.format.has_alpha() { 0 } else { c },
-            );
-            native.iter().flatten().fold(
-                output.saturating_add(area).saturating_add(decoder),
-                |sum, n| sum.saturating_add(n.bytes(mapped)),
-            )
+            native
+                .iter()
+                .flatten()
+                .fold(area.saturating_add(decoder), |sum, n| {
+                    sum.saturating_add(n.bytes(mapped, stripe_rows))
+                })
         })
     }
 
     /// The bins `request` asks for.
     pub fn request(&mut self, request: &ImageRequest<'_>) -> Result<ImageRegion, RequestError> {
+        self.read_request(request, None).map(|r| r.0)
+    }
+
+    /// Reads the requested bins and any distinct pending overview in one traversal.
+    pub fn request_with_overview(
+        &mut self,
+        request: &ImageRequest<'_>,
+    ) -> Result<(ImageRegion, Option<ImageRegion>), RequestError> {
+        self.read_request(request, self.overview_grid(request.plane))
+    }
+
+    fn read_request(
+        &mut self,
+        request: &ImageRequest<'_>,
+        overview: Option<(u32, u32)>,
+    ) -> Result<(ImageRegion, Option<ImageRegion>), RequestError> {
         let plane = *self
             .layout
             .plane(request.plane)
@@ -525,67 +637,99 @@ impl ImageSource {
             w,
             plane.format.channels(),
         );
-        let mut rows_decoded = 0;
-        let mut bytes_inflated = 0;
+        let mut extra = overview
+            .filter(|&g| (g, [0, 0, g.0, g.1]) != (grid, w))
+            .map(|g| {
+                (
+                    g,
+                    Area::new(
+                        (plane.width, plane.height),
+                        g,
+                        [0, 0, g.0, g.1],
+                        plane.format.channels(),
+                    ),
+                )
+            });
+        let mut work = Work::default();
         if let Some(decoded) = &self.decoded {
-            rows_decoded = decoded.run(request.plane, &mut area, request.cancel)?;
+            work.rows = decoded.run(request.plane, &mut area, request.cancel)?;
+        } else if self.is_region_indexed(request.plane) {
+            let (cols, rows) = if extra.is_some() {
+                (0..plane.width, 0..plane.height)
+            } else {
+                (area.columns(), area.rows())
+            };
+            work = self
+                .bands
+                .as_mut()
+                .ok_or(RequestError::Failed)?
+                .visit_indexed(
+                    request.plane,
+                    &self.asset.0.samples,
+                    cols.clone(),
+                    rows,
+                    poll,
+                    |first, stripe| {
+                        area.push_stripe(first, cols.clone(), stripe);
+                        if let Some((_, overview)) = &mut extra {
+                            overview.push_stripe(first, cols.clone(), stripe);
+                        }
+                    },
+                )?;
+            if poll()
+                || self
+                    .token
+                    .as_ref()
+                    .is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err(RequestError::Cancelled);
+            }
+            self.overview[request.plane as usize] = None;
         } else {
-            let entry_overview = [Plane::Image, Plane::Mask].map(|p| self.has_pending_overview(p));
             let obj = &self.asset.0.samples;
             let rows = area.rows();
             let columns = area.columns();
             let c = plane.format.channels();
-            let full = entry_overview[request.plane as usize]
-                && columns == (0..plane.width)
-                && rows == (0..plane.height);
             let mut y = rows.start;
             while y < rows.end {
                 if poll() {
-                    if let Some(bands) = &mut self.bands {
-                        bands.release_overview();
-                    }
                     return Err(RequestError::Cancelled);
                 }
                 if self.bands.is_none() {
-                    let mut bands = Bands::new(
+                    let bands = Bands::new(
                         &self.asset,
                         self.token.as_ref().ok_or(RequestError::Failed)?,
                         self.hint,
                         &|bytes| bytes <= self.band_budget,
                     )?;
-                    if self.regions {
-                        bands.enable_regions()?;
-                    }
                     self.bands = Some(bands);
                 }
                 let bands = self.bands.as_mut().ok_or(RequestError::Failed)?;
                 let end = y
-                    .saturating_add(bands.request_rows(request.plane, columns.len()) as u32)
+                    .saturating_add(bands.request_rows(request.plane) as u32)
                     .min(rows.end);
-                let band = match bands.read_band(request.plane, &columns, y..end, obj, full, poll) {
+                let band = match bands.read_band(request.plane, &columns, y..end, obj) {
                     Ok(result) => result,
                     Err(error) => {
-                        if bands.indexed() && obj.mask.is_none() {
-                            bands.release_overview();
+                        if bands.any_indexed() {
+                            bands.rewind_plane(request.plane);
                             return Err(error);
                         }
-                        self.allow_overview = entry_overview;
-                        self.retry_scratch =
-                            Some(Box::new([Plane::Image, Plane::Mask].map(|plane| {
-                                bands.scratch_layout(plane, true, entry_overview[plane as usize])
-                            })));
+                        self.retry_scratch = Some(Box::new(
+                            [Plane::Image, Plane::Mask]
+                                .map(|plane| bands.scratch_layout(plane, true)),
+                        ));
                         self.bands = None;
                         return Err(error);
                     }
                 };
                 if poll() {
-                    bands.release_overview();
                     return Err(RequestError::Cancelled);
                 }
                 let solid_tail =
                     band.data.is_some() && end < rows.end && bands.past_samples(request.plane, y);
-                rows_decoded += band.rows;
-                bytes_inflated += band.bytes;
+                work.rows += band.rows;
+                work.inflated += band.bytes;
                 let Some(image) = band.data else {
                     continue;
                 };
@@ -600,41 +744,15 @@ impl ImageSource {
             }
         }
 
-        let (data, coverage) = area.finish();
-        let (format, data) = match coverage {
-            // The data ended early: rows missing count as transparent.
-            Some(coverage) if !plane.format.has_alpha() => {
-                let c = plane.format.channels();
-                let row = (w[2] - w[0]) as usize;
-                let mut out = Vec::with_capacity(data.len() / c * (c + 1));
-                for (texels, a) in data.chunks_exact(row * c).zip(coverage) {
-                    for texel in texels.chunks_exact(c) {
-                        out.extend_from_slice(texel);
-                        out.push(a);
-                    }
-                }
-                (plane.format.with_alpha(), out)
-            }
-            _ => (plane.format, data),
-        };
-        let to_image = Affine::scale_non_uniform(
-            plane.width as f64 * plane.to_image.0 / grid.0 as f64,
-            plane.height as f64 * plane.to_image.1 / grid.1 as f64,
-        ) * Affine::translate((w[0] as f64, w[1] as f64));
-        Ok(ImageRegion {
-            format,
-            data,
-            window: w,
-            grid,
-            to_image,
-            rows_decoded,
-            bytes_inflated,
-        })
+        Ok((
+            ImageRegion::from_area(area, plane, grid, w, work),
+            extra.map(|(g, a)| ImageRegion::from_area(a, plane, g, [0, 0, g.0, g.1], work)),
+        ))
     }
 
     fn plane_layouts(&self, plane: Plane) -> [Option<NativeLayout>; 2] {
         if let Some(bands) = &self.bands {
-            return bands.scratch_layout(plane, false, self.allow_overview[plane as usize]);
+            return bands.scratch_layout(plane, false);
         }
         self.retry_scratch
             .as_ref()

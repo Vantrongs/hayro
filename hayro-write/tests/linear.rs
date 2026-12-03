@@ -659,3 +659,45 @@ fn a_page_listed_many_times_is_copied_once() {
         "{small:?} for 128 pages, {large:?} for 256"
     );
 }
+
+#[test]
+fn unique_large_dct_stream_is_copied_with_bounded_scratch() {
+    use hayro_write::{
+        extract_streaming,
+        pdf_writer::{self, Chunk, Filter, Name, StreamingPdf},
+    };
+    const SIZE: usize = (10 << 20) + 37;
+    let [catalog, tree, image] = [1, 2, 3].map(Ref::new);
+    let mut input = pdf_writer::Pdf::new();
+    input
+        .catalog(catalog)
+        .pages(tree)
+        .pair(Name(b"Image"), image);
+    input.pages(tree).count(0);
+    let body: Vec<_> = (0..SIZE).map(|i| (i ^ (i >> 10)) as u8).collect();
+    input.stream(image, &body).filter(Filter::DctDecode);
+    let source = Pdf::new(input.finish()).unwrap();
+    let mut out = StreamingPdf::new(Vec::with_capacity(SIZE + (8 << 10)), 1, 7).unwrap();
+    let mut next = Ref::new(1);
+    let (result, used) = allocations::measure(|| {
+        extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[ExtractionQuery::new_catalog_entry(b"Image")],
+            &mut out,
+        )
+        .unwrap()
+    });
+    assert!(used.largest < 64 << 10, "{used:?}");
+    let root = next.bump();
+    let mut catalog = Chunk::new();
+    result.write_catalog(&mut catalog.indirect(root).start());
+    catalog.pages(result.page_tree_parent_ref).count(0);
+    out.write_chunk(&catalog).unwrap();
+    let pdf = Pdf::new(out.finish(root, next.bump()).unwrap()).unwrap();
+    let id = hayro_syntax::object::ObjRef::new(result.root_refs[0].unwrap().get() as u32, 0);
+    let stream = pdf.xref().get::<Stream<'_>>(id.into()).unwrap();
+    assert_eq!(stream.try_raw_data().unwrap().as_ref(), body);
+    assert_eq!(stream.dict().get::<usize>("Length"), Some(SIZE));
+}

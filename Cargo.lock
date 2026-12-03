@@ -1087,7 +1087,7 @@ dependencies = [
 [[package]]
 name = "pdf-writer"
 version = "0.15.0"
-source = "git+https://github.com/Vantrongs/pdf-writer?rev=85b22f3cf31f945fcc471b8c4d051c4be165a578#85b22f3cf31f945fcc471b8c4d051c4be165a578"
+source = "git+https://github.com/Vantrongs/pdf-writer?rev=15e40293264bd87bcde9c87972baa30a67e7623e#15e40293264bd87bcde9c87972baa30a67e7623e"
 dependencies = [
  "bitflags",
  "itoa",
@@ -2317,7 +2317,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zune-core"
 version = "0.5.4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=5d947db2a3f6d8ef0811162ef4d393bc0550bb5b#5d947db2a3f6d8ef0811162ef4d393bc0550bb5b"
+source = "git+https://github.com/Vantrongs/zune-image?rev=94b8df2473f305bf29a182034ea6aeacf02cf41a#94b8df2473f305bf29a182034ea6aeacf02cf41a"
 
 [[package]]
 name = "zune-jpeg"
@@ -2331,7 +2331,8 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=5d947db2a3f6d8ef0811162ef4d393bc0550bb5b#5d947db2a3f6d8ef0811162ef4d393bc0550bb5b"
+source = "git+https://github.com/Vantrongs/zune-image?rev=94b8df2473f305bf29a182034ea6aeacf02cf41a#94b8df2473f305bf29a182034ea6aeacf02cf41a"
 dependencies = [
+ "memchr",
  "zune-core",
 ]

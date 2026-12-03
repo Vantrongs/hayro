@@ -210,6 +210,22 @@ impl Area {
         self.cols.clone()
     }
 
+    pub(super) fn push_stripe(&mut self, first: u32, columns: Range<u32>, data: &[u8]) {
+        let stride = columns.len() * self.channels;
+        let wanted = self.rows();
+        let start = first.max(wanted.start);
+        let end = (first + (data.len() / stride) as u32).min(wanted.end);
+        if start >= end {
+            return;
+        }
+        let offset = (self.cols.start - columns.start) as usize * self.channels;
+        let width = self.cols.len() * self.channels;
+        let stripe = &data[(start - first) as usize * stride..(end - first) as usize * stride];
+        for row in stripe.chunks_exact(stride) {
+            self.push(&row[offset..offset + width]);
+        }
+    }
+
     /// Adds the next source row (`columns()` texels).
     pub(crate) fn push(&mut self, row: &[u8]) {
         self.push_prefix(row, &[]);
