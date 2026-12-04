@@ -890,23 +890,28 @@ fn shared_page_contents(
         })
         .collect();
     let mut shared = hash::Map::default();
-    if selected.len() > 1 {
-        let mut groups = std::collections::BTreeMap::new();
-        for index in selected {
-            if let Some(contents) = pages.get(index).and_then(Page::stored_contents) {
-                let (first, others) = groups.entry(contents).or_insert((index, Vec::new()));
-                if *first != index {
-                    others.push(index);
-                }
-            }
+    if selected.len() <= 1 {
+        return shared;
+    }
+    let mut by_key: hash::Map<_, Vec<_>> = hash::Map::default();
+    for index in selected {
+        if let Some(page) = pages.get(index) {
+            by_key.entry(page.key()).or_default().push(index);
         }
-        for (first, others) in groups.into_values() {
-            let key = pages[first].key();
-            if others.iter().any(|&i| key != pages[i].key()) {
-                shared.insert(first, first);
-                shared.extend(others.into_iter().map(|i| (i, first)));
-            }
+    }
+    if by_key.len() <= 1 {
+        return shared;
+    }
+
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for indices in by_key.into_values() {
+        if let Some(contents) = pages[indices[0]].stored_contents() {
+            groups.entry(contents).or_default().push(indices);
         }
+    }
+    for group in groups.into_values().filter(|group| group.len() > 1) {
+        let first = group[0][0];
+        shared.extend(group.into_iter().flatten().map(|index| (index, first)));
     }
     shared
 }

@@ -661,6 +661,52 @@ fn a_page_listed_many_times_is_copied_once() {
 }
 
 #[test]
+fn streaming_a_repeated_page_reads_its_contents_array_once() {
+    use hayro_syntax::work::EXAMINED;
+    use hayro_write::pdf_writer::{self, StreamingPdf};
+    let [small, large] = [128, 256].map(|n| {
+        let [catalog, tree, page, contents, stream] = [1, 2, 3, 4, 5].map(Ref::new);
+        let mut input = pdf_writer::Pdf::new();
+        input.catalog(catalog).pages(tree);
+        input
+            .pages(tree)
+            .kids(std::iter::repeat_n(page, n))
+            .count(n as i32);
+        input
+            .page(page)
+            .parent(tree)
+            .media_box(pdf_writer::Rect::new(0., 0., 100., 100.))
+            .contents(contents);
+        input.indirect(contents).array().items([stream; 512]);
+        input.stream(stream, b"q Q");
+        let source = Pdf::new(input.finish()).unwrap();
+        assert_eq!(source.pages().len(), n);
+        let queries: Vec<_> = (0..n).map(ExtractionQuery::new_xobject).collect();
+        let mut next = Ref::new(1);
+        let mut output = StreamingPdf::new(std::io::sink(), 1, 7).unwrap();
+        EXAMINED.set(0);
+        let result = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &queries,
+            &mut output,
+        )
+        .unwrap();
+        let work = EXAMINED.get();
+        let first = result.root_refs[0].unwrap();
+        assert_eq!(result.root_refs.len(), n);
+        assert!(result.root_refs.iter().all(|r| r.unwrap() == first));
+        work
+    });
+    assert!(small > 0);
+    assert!(
+        large <= small * 6 / 5,
+        "{small} bytes examined for 128 listings, {large} for 256"
+    );
+}
+
+#[test]
 fn unique_large_dct_stream_is_copied_with_bounded_scratch() {
     use hayro_write::{
         extract_streaming,
