@@ -256,7 +256,14 @@ fn extract_into<W: Write>(
         return Err(ExtractionError::UnreadablePageTree(id.into()).into());
     }
     let xref = pdf.xref();
-    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings, queries.len() > 1);
+    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings);
+    let mut contents = StreamingContents::default();
+    if queries.len() > 1 {
+        match sink {
+            Sink::Chunks(_) => ctx.encoded = Some(ContentCache::default()),
+            Sink::Streaming { .. } => contents.shared = shared_page_contents(pages, queries),
+        }
+    }
 
     let mut oc_properties = None;
     for query in queries {
@@ -295,7 +302,7 @@ fn extract_into<W: Write>(
         } = sink
             && let Some((id, body)) = pending_page_body.take()
         {
-            stream_page_body(output, id, body, &pages[query.page_index], &mut ctx)?;
+            contents.write_body(output, id, body, &pages[query.page_index], &mut ctx)?;
             *wrote = true;
         }
         ctx.flush(sink)?;
@@ -326,6 +333,7 @@ fn extract_into<W: Write>(
         }
         ctx.root_refs.push(res);
     }
+    drop(contents);
     ctx.encoded = None;
 
     let single_source = queries.iter().any(|q| {
@@ -516,7 +524,6 @@ impl<'a> ExtractionContext<'a> {
         mut new_ref: Box<dyn FnMut() -> Ref + 'a>,
         pdf: &'a Pdf,
         chunk_settings: ChunkSettings,
-        reuse_content: bool,
     ) -> Self {
         let page_tree_parent_ref = new_ref();
         Self {
@@ -534,7 +541,7 @@ impl<'a> ExtractionContext<'a> {
             pdf,
             new_ref,
             page_contents: hash::Map::default(),
-            encoded: reuse_content.then(ContentCache::default),
+            encoded: None,
             root_refs: Vec::new(),
             page_tree_parent_ref,
             chunk_settings,
@@ -859,17 +866,110 @@ impl PageBody {
     }
 }
 
-struct PageBodySink<'a>(Option<&'a mut dyn Write>);
+const MAX_CACHED_BYTES: usize = 16 << 20;
+
+#[derive(Default)]
+struct StreamingContents {
+    shared: hash::Map<usize, usize>,
+    last: Option<usize>,
+    bytes: Option<Vec<u8>>,
+}
+
+fn shared_page_contents(
+    pages: &[Page<'_>],
+    queries: &[ExtractionQuery],
+) -> hash::Map<usize, usize> {
+    let selected: hash::Set<_> = queries
+        .iter()
+        .filter_map(|query| match query.query_type {
+            ExtractionQueryType::Page | ExtractionQueryType::XObject => Some(query.page_index),
+            ExtractionQueryType::UserSpaceXObject(b) if b.iter().all(|n| n.is_finite()) => {
+                Some(query.page_index)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut shared = hash::Map::default();
+    if selected.len() > 1 {
+        let mut groups = std::collections::BTreeMap::new();
+        for index in selected {
+            if let Some(contents) = pages.get(index).and_then(Page::stored_contents) {
+                let (first, others) = groups.entry(contents).or_insert((index, Vec::new()));
+                if *first != index {
+                    others.push(index);
+                }
+            }
+        }
+        for (first, others) in groups.into_values() {
+            let key = pages[first].key();
+            if others.iter().any(|&i| key != pages[i].key()) {
+                shared.insert(first, first);
+                shared.extend(others.into_iter().map(|i| (i, first)));
+            }
+        }
+    }
+    shared
+}
+
+impl StreamingContents {
+    fn write_body<'a>(
+        &mut self,
+        output: &mut pdf_writer::StreamingPdf<impl Write>,
+        id: Ref,
+        body: PageBody,
+        page: &Page<'a>,
+        ctx: &mut ExtractionContext<'a>,
+    ) -> Result<(), ExtractToError> {
+        let copy = if let Some(&first) = self.shared.get(&ctx.page) {
+            if self.last == Some(first) {
+                if let Some(bytes) = &self.bytes {
+                    output.write_stream(
+                        id,
+                        StreamLength::Known(bytes.len()),
+                        |dict| ctx.read_page(|ctx| body.entries(dict, page, ctx)),
+                        |out| out.write_all(bytes),
+                    )?;
+                    return Ok(());
+                }
+            } else {
+                self.last = Some(first);
+                self.bytes = Some(Vec::new());
+            }
+            &mut self.bytes
+        } else {
+            &mut None
+        };
+        stream_page_body(output, id, body, page, ctx, copy)
+    }
+}
+
+struct PageBodySink<'a> {
+    output: Option<&'a mut dyn Write>,
+    copy: &'a mut Option<Vec<u8>>,
+}
 
 impl Write for PageBodySink<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.0
-            .as_mut()
-            .map_or(Ok(data.len()), |out| retry_interrupted(|| out.write(data)))
+        let Some(out) = &mut self.output else {
+            return Ok(data.len());
+        };
+        let n = retry_interrupted(|| out.write(data))?;
+        if let Some(bytes) = self.copy {
+            let end = bytes.len().saturating_add(n);
+            if end > MAX_CACHED_BYTES {
+                *self.copy = None;
+            } else {
+                if end > bytes.capacity() {
+                    bytes.reserve_exact(end.next_power_of_two() - bytes.len());
+                }
+                bytes.extend_from_slice(&data[..n]);
+            }
+        }
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0
+        self.output
             .as_mut()
             .map_or(Ok(()), |out| retry_interrupted(|| out.flush()))
     }
@@ -890,6 +990,7 @@ fn stream_page_body<'a>(
     body: PageBody,
     page: &Page<'a>,
     ctx: &mut ExtractionContext<'a>,
+    copy: &mut Option<Vec<u8>>,
 ) -> Result<(), ExtractToError> {
     let mut source_error = None;
     let result = output.write_stream(
@@ -897,7 +998,10 @@ fn stream_page_body<'a>(
         StreamLength::Indirect(ctx.new_ref()),
         |dict| ctx.read_page(|ctx| body.entries(dict, page, ctx)),
         |out| {
-            let mut encoder = encoder(PageBodySink(Some(out)));
+            let mut encoder = encoder(PageBodySink {
+                output: Some(out),
+                copy,
+            });
             let mut sink_loss = None;
             let decoded = page.try_page_stream_with(&mut |data| {
                 let (result, lost) = page.xref().apart(|| encoder.write_all(data));
@@ -914,7 +1018,7 @@ fn stream_page_body<'a>(
                 }
             };
             // Dropping the encoder attempts to finish even after an error.
-            encoder.get_mut().0 = None;
+            encoder.get_mut().output = None;
             result
         },
     );
@@ -928,7 +1032,6 @@ fn encoded_content<'a>(
     page: &Page<'a>,
     cache: Option<&mut ContentCache<'a>>,
 ) -> Result<Rc<Vec<u8>>, ContentError> {
-    const MAX_CACHED_BYTES: usize = 16 << 20;
     let Some(cache) = cache else {
         return encode_page_stream(page);
     };

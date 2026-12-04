@@ -1121,6 +1121,146 @@ fn a_self_carried_resource_reports_its_object_number() {
     }
 }
 
+fn shared_page_contents(pages: usize, first: &[u8]) -> Pdf {
+    let mut input = pdf_writer::Pdf::new();
+    let mut next = Ref::new(1);
+    let catalog = next.bump();
+    let tree = next.bump();
+    let contents = [next.bump(), next.bump()];
+    let kids: Vec<_> = (0..pages).map(|_| next.bump()).collect();
+    input.catalog(catalog).pages(tree);
+    input
+        .pages(tree)
+        .kids(kids.iter().copied())
+        .count(pages as i32);
+    for (i, id) in kids.into_iter().enumerate() {
+        let mut page = input.page(id);
+        page.parent(tree)
+            .media_box(pdf_writer::Rect::new(0., 0., 100. + i as f32, 100.))
+            .contents_array(contents);
+    }
+    input
+        .stream(contents[0], first)
+        .filter(pdf_writer::Filter::FlateDecode);
+    input.stream(contents[1], b"Q");
+    Pdf::new(input.finish()).unwrap()
+}
+
+#[test]
+fn streaming_decodes_shared_contents_once_for_twenty_forms() {
+    use hayro_syntax::work::TOLD;
+    let ops = b"q ".repeat(32768);
+    let source = shared_page_contents(20, &fixtures::stored_zlib(&ops, 8192));
+    let queries: Vec<_> = (0..20).map(ExtractionQuery::new_xobject).collect();
+    let streamed = |queries: &[ExtractionQuery]| {
+        let mut next = Ref::new(1);
+        let catalog = next.bump();
+        let mut out = pdf_writer::StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+        TOLD.set(0);
+        let result = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            queries,
+            &mut out,
+        )
+        .unwrap();
+        let work = TOLD.get();
+        let mut top = pdf_writer::Chunk::new();
+        result.write_catalog(&mut top.indirect(catalog).start());
+        top.pages(result.page_tree_parent_ref).count(0);
+        out.write_chunk(&top).unwrap();
+        (
+            work,
+            result,
+            Pdf::new(out.finish(catalog, next.bump()).unwrap()).unwrap(),
+        )
+    };
+    let (one, _, _) = streamed(&queries[..1]);
+    let (all, result, copy) = streamed(&queries);
+    assert!(one >= ops.len());
+    assert_eq!(all, one);
+    let expected = [ops.as_slice(), b" Q "].concat();
+    for (i, root) in result.root_refs.into_iter().enumerate() {
+        let form = get(&copy, root.unwrap());
+        assert_eq!(form.decoded().unwrap().as_ref(), expected);
+        if i > 0 {
+            assert!(matches!(
+                form.dict().get_written(b"Length"),
+                Some(Written::Number(_))
+            ));
+        }
+        assert_eq!(
+            form.dict().get::<Rect>(b"BBox").unwrap().x1,
+            100. + i as f64
+        );
+    }
+
+    let queries = [
+        ExtractionQuery::new_user_space_xobject(0, [0., 0., 24., 24.]),
+        ExtractionQuery::new_page(1),
+    ];
+    let (work, result, copy) = streamed(&queries);
+    assert_eq!(work, one);
+    let chunk = run(&source, &queries).unwrap();
+    let from_page = |pdf: &Pdf, root| {
+        copied_dict(pdf, root)
+            .get::<Stream<'_>>(b"Contents")
+            .unwrap()
+            .try_raw_data()
+            .unwrap()
+            .into_owned()
+    };
+    assert_eq!(
+        from_page(&copy, result.root_refs[1].unwrap()),
+        from_page(&reread(&chunk), chunk.root_refs[1].unwrap()),
+    );
+}
+
+#[test]
+fn a_failed_shared_contents_write_prevents_finalization() {
+    use std::io;
+
+    let queries = [
+        ExtractionQuery::new_user_space_xobject(0, [0., 0., 24., 24.]),
+        ExtractionQuery::new_page(1),
+    ];
+    for valid in [true, false] {
+        let data = if valid {
+            fixtures::stored_zlib(b"q", 16)
+        } else {
+            b"broken".to_vec()
+        };
+        let source = shared_page_contents(2, &data);
+        let mut next = Ref::new(1);
+        let mut sink = BodyWriter {
+            fail_on_attempt: Some((2, io::ErrorKind::BrokenPipe)),
+            ..Default::default()
+        };
+        let mut output = pdf_writer::StreamingPdf::new(&mut sink, 1, 7).unwrap();
+        let err = hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &queries,
+            &mut output,
+        )
+        .unwrap_err();
+        if valid {
+            assert!(
+                matches!(err, hayro_write::ExtractToError::Sink(ref e) if e.kind() == io::ErrorKind::BrokenPipe),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, hayro_write::ExtractToError::Source(ExtractionError::Content(0, ContentError::Decode(Some(id), _))) if id.obj_number == 3),
+                "{err:?}"
+            );
+        }
+        assert!(output.finish(next.bump(), next.bump()).is_err());
+    }
+}
+
 #[test]
 fn shared_contents_keep_each_forms_resources_and_validate_changed_sequences() {
     use flate2::{Compression, write::ZlibEncoder};
@@ -1497,15 +1637,17 @@ fn required_stream_failure_after_a_page_chunk_prevents_finalization() {
 struct BodyWriter {
     bytes: Vec<u8>,
     body_attempts: usize,
-    interrupt: bool,
+    fail_on_attempt: Option<(usize, std::io::ErrorKind)>,
 }
 
 impl std::io::Write for BodyWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.bytes.ends_with(b"\nstream\n") {
             self.body_attempts += 1;
-            if std::mem::take(&mut self.interrupt) {
-                return Err(std::io::ErrorKind::Interrupted.into());
+            if let Some((attempt, kind)) = self.fail_on_attempt
+                && self.body_attempts == attempt
+            {
+                return Err(kind.into());
             }
         }
         self.bytes.write(data)
@@ -1554,7 +1696,7 @@ fn streamed_page_retries_an_interrupted_compressor_finish() {
     let catalog = next.bump();
     let mut output = pdf_writer::StreamingPdf::new(
         BodyWriter {
-            interrupt: true,
+            fail_on_attempt: Some((1, std::io::ErrorKind::Interrupted)),
             ..Default::default()
         },
         1,

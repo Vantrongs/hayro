@@ -756,3 +756,58 @@ fn large_page_contents_and_form_bodies_stream_with_bounded_scratch() {
     assert!(form.try_raw_data().unwrap().len() > 10 << 20);
     assert_eq!(form.decoded().unwrap().as_ref(), body);
 }
+
+#[test]
+fn shared_contents_larger_than_the_cache_stream_to_each_page() {
+    use hayro_write::pdf_writer::{self, Chunk, StreamingPdf};
+    let mut random = Random(0x7113);
+    let mut body = b"q BI /W 4096 /H 4352 /BPC 8 /CS /G ID\n".to_vec();
+    body.extend((0..4096 * 4352).map(|_| random.below(256) as u8));
+    body.extend_from_slice(b"\nEI Q");
+
+    let [catalog, tree, first, second, contents] = [1, 2, 3, 4, 5].map(Ref::new);
+    let mut input = pdf_writer::Pdf::new();
+    input.catalog(catalog).pages(tree);
+    input.pages(tree).kids([first, second]).count(2);
+    for id in [first, second] {
+        input
+            .page(id)
+            .parent(tree)
+            .contents(contents)
+            .media_box(pdf_writer::Rect::new(0., 0., 100., 100.));
+    }
+    input.stream(contents, &body);
+    let source = Pdf::new(input.finish()).unwrap();
+    let mut output =
+        StreamingPdf::new(Vec::with_capacity(2 * body.len() + (128 << 10)), 1, 7).unwrap();
+    let mut next = Ref::new(1);
+    let root = next.bump();
+    let (result, used) = allocations::measure(|| {
+        hayro_write::extract_streaming(
+            &source,
+            Box::new(|| next.bump()),
+            ChunkSettings::default(),
+            &[0, 1].map(ExtractionQuery::new_page),
+            &mut output,
+        )
+        .unwrap()
+    });
+    assert!(used.largest <= 16 << 20 && used.peak < 17 << 20, "{used:?}");
+    let mut top = Chunk::new();
+    result.write_catalog(&mut top.indirect(root).start());
+    top.pages(result.page_tree_parent_ref)
+        .kids(result.root_refs.into_iter().map(Result::unwrap))
+        .count(2);
+    output.write_chunk(&top).unwrap();
+    let copy = Pdf::new(output.finish(root, next.bump()).unwrap()).unwrap();
+    assert_eq!(copy.pages().len(), 2);
+    for page in copy.pages().iter() {
+        let contents = page.raw().get::<Stream<'_>>(b"Contents").unwrap();
+        assert!(contents.try_raw_data().unwrap().len() > 16 << 20);
+        assert!(matches!(
+            contents.dict().get_written(b"Length"),
+            Some(hayro_syntax::object::Written::Ref(_))
+        ));
+        assert_eq!(page.try_page_stream().unwrap(), body);
+    }
+}

@@ -115,17 +115,43 @@ pub struct StoredContents<'a> {
     order: Vec<usize>,
 }
 
+impl Ord for StoredContents<'_> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        use core::cmp::Ordering::Equal;
+        let bytes = |a: &[u8], b: &[u8]| {
+            if core::ptr::eq(a, b) {
+                Equal
+            } else {
+                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+            }
+        };
+        self.array
+            .cmp(&other.array)
+            .then_with(|| self.unique.len().cmp(&other.unique.len()))
+            .then_with(|| self.order.len().cmp(&other.order.len()))
+            .then_with(|| self.order.cmp(&other.order))
+            .then_with(|| {
+                self.unique
+                    .iter()
+                    .zip(&other.unique)
+                    .map(|((dict, data), (other_dict, other_data))| {
+                        bytes(dict, other_dict).then_with(|| bytes(data, other_data))
+                    })
+                    .find(|&order| order != Equal)
+                    .unwrap_or(Equal)
+            })
+    }
+}
+
+impl PartialOrd for StoredContents<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl PartialEq for StoredContents<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let same = |a: &[u8], b: &[u8]| core::ptr::eq(a, b) || a == b;
-        self.array == other.array
-            && self.order == other.order
-            && self.unique.len() == other.unique.len()
-            && self.unique.iter().zip(&other.unique).all(
-                |((dict, data), (other_dict, other_data))| {
-                    same(dict, other_dict) && same(data, other_data)
-                },
-            )
+        self.cmp(other).is_eq()
     }
 }
 
