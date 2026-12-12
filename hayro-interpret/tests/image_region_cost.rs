@@ -460,11 +460,22 @@ fn encoded_baseline(
     interval: u16,
     sampling: jpeg_encoder::SamplingFactor,
 ) -> Vec<u8> {
+    encoded_jpeg(width, height, interval, sampling, false)
+}
+
+fn encoded_jpeg(
+    width: u16,
+    height: u16,
+    interval: u16,
+    sampling: jpeg_encoder::SamplingFactor,
+    progressive: bool,
+) -> Vec<u8> {
     let pixels: Vec<_> = (0..usize::from(width) * usize::from(height) * 3)
         .map(|i| (i ^ (i / 91)) as u8)
         .collect();
     let mut jpeg = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 83);
+    encoder.set_progressive(progressive);
     encoder.set_restart_interval(interval);
     encoder.set_sampling_factor(sampling);
     encoder
@@ -1186,14 +1197,89 @@ fn folded_forward_cancellation_survives_a_token_reset_and_can_retry() {
 }
 
 #[test]
-fn unsupported_index_keeps_sequential_samples() {
+fn progressive_crops_and_scale_changes_match_forward_rows() {
+    use jpeg_encoder::SamplingFactor::{R_4_2_0, R_4_4_4};
+    for (sampling, restart, transform) in [(R_4_2_0, 0, 1), (R_4_4_4, 17, 0)] {
+        let jpeg = encoded_jpeg(97, 1027, restart, sampling, true);
+        let dict = format!(
+            "/Width 97 /Height 1027 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /DecodeParms << /ColorTransform {transform} >>"
+        );
+        let asset = asset(&dict, &jpeg);
+        let mut source = asset.open_for_regions(Some((13, 129)), |_| true).unwrap();
+        for pitch in [8, 1, 2, 4, 8] {
+            let grid = (97_u32.div_ceil(pitch), 1027_u32.div_ceil(pitch));
+            let before = source.layout().image;
+            let reused = source.retarget_jpeg(Some(grid));
+            assert_eq!(reused, before.to_image.0 == f64::from(pitch));
+            if !reused {
+                assert_eq!(source.layout().image, before);
+                source = asset.open_for_regions(Some(grid), |_| true).unwrap();
+            }
+            let mut reference = asset.open(Some(grid)).unwrap();
+            assert_eq!(source.layout().image, reference.layout().image);
+            assert!(source.retarget_jpeg(Some(grid)));
+            let crop = |first, end| jpeg_request(grid, [2, first, grid.0 - 1, end]);
+            let middle = grid.1 / 2;
+            for (first, end) in [
+                (grid.1 - 9, grid.1),
+                (middle, middle + 31),
+                (middle + 31, middle + 39),
+                (3, 73),
+                (middle - 2, middle + 16),
+            ] {
+                let request = crop(first, end);
+                let scratch = source.request_scratch(Plane::Image, grid).unwrap()(request.window);
+                let before = source.checkpoint_bytes();
+                let (actual, used) = allocations::measure(|| source.request(&request).unwrap());
+                assert!(used.peak <= scratch, "{used:?} > {scratch}");
+                assert_eq!(
+                    used.held,
+                    actual.data.capacity() + source.checkpoint_bytes() - before
+                );
+                let expected = reference.request(&request).unwrap();
+                assert_eq!(actual.data, expected.data);
+                assert_eq!(actual.rows_decoded, end - first);
+                assert_eq!(source.request(&crop(end - 1, end)).unwrap().rows_decoded, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn progressive_mask_resumes_as_a_baseline_stripe_companion() {
+    let color = encoded_baseline(512, 512, 7, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let asset = image_asset(
+        "/Width 512 /Height 512 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 6 0 R",
+        &color,
+        Some((
+            "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode",
+            include_bytes!("fixtures/progressive-gray.jpg"),
+        )),
+    );
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    let mut reference = asset.open(None).unwrap();
+    assert!(source.is_region_indexed(Plane::Image));
+    assert!(source.layout().mask.is_none());
+    for first in [465, 256, 91] {
+        let req = jpeg_request((512, 512), [10, first, 41, first + 47]);
+        let scratch = source.request_scratch(Plane::Image, req.grid).unwrap()(req.window);
+        let (actual, used) = allocations::measure(|| source.request(&req).unwrap());
+        assert!(used.peak <= scratch, "{used:?} > {scratch}");
+        assert_eq!(actual.data, reference.request(&req).unwrap().data);
+        assert_eq!(actual.rows_decoded, 2 * 47);
+    }
+}
+
+#[test]
+fn jpeg_row_readers_preserve_samples_without_an_mcu_index() {
     let wide = baseline(0, jpeg_encoder::SamplingFactor::F_4_1);
-    for (jpeg, w, h) in [
-        (wide.as_slice(), 547, 99),
+    for (jpeg, w, h, progressive) in [
+        (wide.as_slice(), 547, 99, false),
         (
             include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg").as_slice(),
             65,
             67,
+            true,
         ),
     ] {
         let asset = asset(
@@ -1210,7 +1296,8 @@ fn unsupported_index_keeps_sequential_samples() {
                 indexed.request(&req).unwrap().data,
                 sequential.request(&req).unwrap().data
             );
-            assert!(!indexed.retarget_jpeg(None));
+            assert_eq!(indexed.retarget_jpeg(None), progressive);
+            assert!(!indexed.retarget_jpeg(Some((1, 1))));
         }
     }
 }

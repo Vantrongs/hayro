@@ -321,6 +321,49 @@ impl<'a> JpegRows<'a> {
         Ok(self)
     }
 
+    /// Whether this frame supports seekable progressive strips at the selected scale.
+    pub fn can_index_progressive(&mut self) -> Result<bool, DecodeFailure> {
+        self.decoder.can_index_progressive().map_err(decode_failure)
+    }
+
+    /// Opens progressive strips with a separate cap on checkpoint growth.
+    pub fn into_progressive_regions(
+        mut self,
+        checkpoint_budget: usize,
+    ) -> Result<ProgressiveJpegRegions<'a>, DecodeFailure> {
+        let extent = match self.extent {
+            Some(extent) => extent,
+            None => self.index_header()?.0,
+        };
+        let metadata = self.decoder.metadata_bytes();
+        let scale = self.decoder.options().jpeg_get_scale();
+        let coded = self
+            .decoder
+            .dimensions()
+            .ok_or(DecodeFailure::ImageDecode)?;
+        let overhead = size_of::<ProgressiveJpegRegions<'_>>() - size_of_val(&self.decoder);
+        let decoder = self
+            .decoder
+            .into_progressive_index(checkpoint_budget)
+            .map_err(decode_failure)?
+            .ok_or(DecodeFailure::ImageDecode)?;
+        let workspace = decoder
+            .workspace_bytes()
+            .and_then(|n| n.checked_add(metadata))
+            .and_then(|n| n.checked_add(self.owned_input_bytes))
+            .and_then(|n| n.checked_add(overhead))
+            .ok_or(DecodeFailure::Budget)?;
+        Ok(ProgressiveJpegRegions {
+            decoder,
+            extent,
+            scale,
+            coded,
+            colorspace: self.colorspace,
+            owned: self.owned_input_bytes,
+            workspace,
+        })
+    }
+
     /// Opens a baseline JPEG index that validates entropy as its regions are visited.
     pub fn into_lazy_regions(mut self) -> Result<Option<LazyJpegRegions<'a>>, DecodeFailure> {
         let extent = match self.extent {
@@ -483,6 +526,63 @@ impl<'a> JpegRows<'a> {
             data: Cow::Owned(decoded),
             image_data: Some(self.metadata()),
         }
+    }
+}
+
+/// Random access to progressive JPEG rows at a fixed output scale.
+pub struct ProgressiveJpegRegions<'a> {
+    decoder: zune_jpeg::ProgressiveStripIndex<ZCursor<Cow<'a, [u8]>>>,
+    extent: usize,
+    scale: Option<JpegScale>,
+    coded: (usize, usize),
+    colorspace: ColorSpace,
+    owned: usize,
+    workspace: usize,
+}
+
+impl ProgressiveJpegRegions<'_> {
+    /// Reads complete packed rows starting at an output row.
+    pub fn read_rows(&mut self, first: usize, output: &mut [u8]) -> Result<(), DecodeFailure> {
+        self.decoder
+            .read_rows(first, output)
+            .map_err(decode_failure)?;
+        if self.eoi_offset().is_some_and(|end| end != self.extent) {
+            return Err(DecodeFailure::ImageDecode);
+        }
+        transform(self.colorspace, output);
+        Ok(())
+    }
+
+    /// Whether the target uses this index's IDCT scale.
+    pub fn matches_target(&self, target: Option<(u32, u32)>) -> bool {
+        scale_for(self.coded, target) == self.scale
+    }
+
+    /// Offset just past EOI after reading through the final strip.
+    pub fn eoi_offset(&self) -> Option<usize> {
+        self.decoder.eoi_offset()
+    }
+
+    /// Replaces the cancellation check for subsequent reads.
+    pub fn set_cancel(&mut self, cancel: impl Fn() -> bool + Send + Sync + 'static) {
+        self.decoder.set_cancel(cancel);
+    }
+
+    /// Releases the working planes while preserving committed checkpoints.
+    pub fn release_workspace(&mut self) {
+        self.decoder.release_workspace();
+    }
+
+    /// Bytes held by the reader, owned input, index and live planes.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.owned)
+            .saturating_add(self.decoder.retained_bytes())
+    }
+
+    /// Total decoder budget including owned input and pending checkpoint growth.
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspace
     }
 }
 
@@ -708,4 +808,80 @@ fn scale_for((width, height): (usize, usize), target: Option<(u32, u32)>) -> Opt
                     && height.div_ceil(scale.denominator()) >= h as usize
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progressive_rows_match_forward_decode() {
+        let jpeg = include_bytes!("../../tests/fixtures/progressive-65x67.jpg").as_slice();
+        let params = ImageDecodeParams {
+            width: 65,
+            height: 67,
+            ..Default::default()
+        };
+        let open = || JpegRows::new(Cow::Borrowed(jpeg), &Dict::default(), &params, None).unwrap();
+        let mut forward = open();
+        let stride = forward.stride();
+        let mut expected = alloc::vec![0; stride * 67];
+        for row in expected.chunks_exact_mut(stride) {
+            assert_eq!(forward.try_read(row).unwrap(), 1);
+        }
+        let mut reader = open().into_progressive_regions(2 << 20).unwrap();
+        let idle = reader.retained_bytes();
+        for range in [60..67, 25..39, 39..42, 0..1] {
+            let mut rows = alloc::vec![0; stride * range.len()];
+            reader.read_rows(range.start, &mut rows).unwrap();
+            assert_eq!(rows, expected[range.start * stride..range.end * stride]);
+            if range.end == 67 {
+                assert_eq!(reader.eoi_offset(), Some(jpeg.len()));
+            }
+            assert!(reader.retained_bytes() > idle);
+            assert!(reader.retained_bytes() <= reader.workspace_bytes());
+            reader.release_workspace();
+            assert_eq!(reader.retained_bytes(), idle);
+        }
+    }
+
+    #[test]
+    fn progressive_crop_does_not_certify_the_trailer() {
+        let jpeg = include_bytes!("../../tests/fixtures/progressive-65x67.jpg").as_slice();
+        let params = ImageDecodeParams {
+            width: 65,
+            height: 67,
+            ..Default::default()
+        };
+        let dict = Dict::default();
+        let verify_frame = |data: &[u8]| verify(data, &dict, &params, &|_| true, &mut |_| {});
+        assert_eq!(verify_frame(jpeg).unwrap(), 0);
+        let mut extra = jpeg.to_vec();
+        extra.push(1);
+        let mut reader = JpegRows::new(Cow::Borrowed(&extra), &dict, &params, None)
+            .unwrap()
+            .into_progressive_regions(0)
+            .unwrap();
+        let mut row = [0; 65 * 3];
+        reader.read_rows(0, &mut row).unwrap();
+        assert_eq!(reader.eoi_offset(), None);
+        assert!(matches!(
+            reader.read_rows(66, &mut row),
+            Err(DecodeFailure::ImageDecode)
+        ));
+        assert!(matches!(
+            verify_frame(&extra),
+            Err(DecodeFailure::ImageDecode)
+        ));
+        let truncated = &jpeg[..jpeg.len() - 2];
+        assert!(matches!(
+            verify_frame(truncated),
+            Err(DecodeFailure::ImageDecode)
+        ));
+        let forward = JpegRows::new(Cow::Borrowed(truncated), &dict, &params, None).unwrap();
+        assert!(matches!(
+            forward.into_progressive_regions(0),
+            Err(DecodeFailure::ImageDecode)
+        ));
+    }
 }

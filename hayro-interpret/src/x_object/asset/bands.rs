@@ -2,11 +2,12 @@ use super::*;
 use crate::x_object::decode::{convert_band, premultiply, unblend_matte};
 use hayro_syntax::Filter;
 use hayro_syntax::object::stream::{
-    DecodedReader, ImageData as Metadata, JpegRows, LazyJpegRegions,
+    DecodedReader, ImageData as Metadata, JpegRows, LazyJpegRegions, ProgressiveJpegRegions,
 };
 use std::sync::atomic::AtomicBool;
 
 const BAND_BYTES: usize = 128 * 1024;
+const MAX_PROGRESSIVE_CHECKPOINT_BYTES: usize = 2 << 20;
 
 #[derive(Default)]
 struct Window {
@@ -52,6 +53,7 @@ enum Producer<'a> {
     Packed(Vec<u8>),
     Jpeg(Box<JpegRows<'a>>),
     Indexed(Box<LazyJpegRegions<'a>>),
+    Progressive(Box<ProgressiveJpegRegions<'a>>),
     Filter(Box<DecodedReader<'a>>),
 }
 
@@ -61,6 +63,7 @@ impl Producer<'_> {
             Self::Packed(bytes) => bytes.capacity(),
             Self::Jpeg(jpeg) => jpeg.retained_bytes(),
             Self::Indexed(jpeg) => jpeg.retained_bytes(),
+            Self::Progressive(jpeg) => jpeg.retained_bytes(),
             Self::Filter(f) => size_of_val(&**f) + f.retained_bytes(),
             _ => 0,
         }
@@ -305,17 +308,34 @@ impl Bands {
             let Producer::Jpeg(jpeg) = producer else {
                 return Ok(());
             };
-            let Some(budget) = jpeg.index_scratch()? else {
-                return Ok(());
+            let progressive_budget = if let Some(bytes) = jpeg.index_scratch()? {
+                if !fits(held.saturating_add(bytes)) {
+                    return Err(RequestError::Budget);
+                }
+                None
+            } else {
+                if !jpeg.can_index_progressive()? {
+                    return Ok(());
+                }
+                let mut bytes = MAX_PROGRESSIVE_CHECKPOINT_BYTES;
+                while !fits(held.saturating_add(bytes)) {
+                    bytes /= 2;
+                    if bytes == 0 {
+                        return Ok(());
+                    }
+                }
+                Some(bytes)
             };
-            if !fits(held.saturating_add(budget)) {
-                return Err(RequestError::Budget);
-            }
             let Producer::Jpeg(jpeg) = std::mem::replace(producer, Producer::Finished) else {
                 unreachable!()
             };
-            let index = jpeg.into_lazy_regions()?.ok_or(RequestError::Failed)?;
-            *producer = Producer::Indexed(Box::new(index));
+            *producer = if let Some(budget) = progressive_budget {
+                self.producer_budget = 0;
+                Producer::Progressive(Box::new(jpeg.into_progressive_regions(budget)?))
+            } else {
+                let index = jpeg.into_lazy_regions()?.ok_or(RequestError::Failed)?;
+                Producer::Indexed(Box::new(index))
+            };
             self.decoder_scratch = 0;
             Ok(())
         });
@@ -326,7 +346,11 @@ impl Bands {
             self.failed = true;
             return Ok(());
         }
-        result
+        result?;
+        if self.progressive() && !fits(self.open_bytes()) {
+            return Err(RequestError::Budget);
+        }
+        Ok(())
     }
 
     pub(super) fn overview_grids(&self, fits: &dyn Fn(usize) -> bool) -> [Option<(u32, u32)>; 2] {
@@ -361,13 +385,19 @@ impl Bands {
     }
 
     fn band_buffers(&self) -> usize {
-        if self.decoder_scratch == 0 {
-            return 0;
+        let window = self
+            .stride
+            .saturating_mul(self.band_rows().min(self.layout.image.height as usize));
+        if self.decoder_scratch != 0 {
+            return self.decoder_scratch.saturating_add(window);
         }
-        self.decoder_scratch.saturating_add(
-            self.stride
-                .saturating_mul(self.band_rows().min(self.layout.image.height as usize)),
-        )
+        self.reader.with_dependent(|_, p| match p {
+            Producer::Progressive(index) => index
+                .workspace_bytes()
+                .saturating_sub(index.retained_bytes())
+                .saturating_add(window.saturating_sub(self.window.data.capacity())),
+            _ => 0,
+        })
     }
 
     fn producer(
@@ -449,7 +479,15 @@ impl Bands {
         if !self.reducible {
             return [Plane::Image, Plane::Mask]
                 .into_iter()
-                .any(|plane| matches!(self.usable_index(plane), Ok(Some(_))));
+                .any(|plane| matches!(self.usable_index(plane), Ok(Some(_))))
+                || self.progressive()
+                || self.mask.as_deref().is_some_and(Self::progressive);
+        }
+        if let Some(reusable) = self.reader.with_dependent(|_, p| match p {
+            Producer::Progressive(index) => Some(index.matches_target(hint)),
+            _ => None,
+        }) {
+            return reusable;
         }
         let Some(pitch) = self.reader.with_dependent_mut(|_, r| match r {
             Producer::Indexed(reader) if !reader.is_failed() => Some(reader.set_target(hint)),
@@ -499,8 +537,24 @@ impl Bands {
         Ok(producers.into_iter().flatten().find(|p| p.indexed()))
     }
 
+    fn progressive(&self) -> bool {
+        self.reader
+            .with_dependent(|_, p| matches!(p, Producer::Progressive(_)))
+    }
+
+    pub(super) fn release_workspace(&mut self) {
+        self.reader.with_dependent_mut(|_, producer| {
+            if let Producer::Progressive(index) = producer {
+                index.release_workspace();
+            }
+        });
+        if let Some(mask) = &mut self.mask {
+            mask.release_workspace();
+        }
+    }
+
     pub(super) fn has_region_state(&self) -> bool {
-        let keep = |band: &Self| band.failed || band.indexed();
+        let keep = |band: &Self| band.failed || band.indexed() || band.progressive();
         keep(self) || self.mask.as_deref().is_some_and(keep)
     }
 
@@ -529,6 +583,41 @@ impl Bands {
 
         let end_bytes = u64::from(end).saturating_mul(self.stride as u64);
         let start = u64::from(first) * self.stride as u64;
+        if self.progressive() {
+            if self.needs_rewind || start < self.window.base || start > self.bytes {
+                self.window.base = start;
+                self.window.data.clear();
+                self.bytes = start;
+                self.needs_rewind = false;
+                self.eof = false;
+            }
+            if self.bytes >= end_bytes {
+                return Ok((true, 0, 0));
+            }
+            let discard = (start - self.window.base) as usize;
+            self.window.data.drain(..discard);
+            self.window.base = start;
+            let offset = self.window.data.len();
+            let needed = (end_bytes - self.bytes) as usize;
+            self.window.data.reserve_exact(needed);
+            self.window.data.resize(offset + needed, 0);
+            let result = self.reader.with_dependent_mut(|_, producer| {
+                let Producer::Progressive(index) = producer else {
+                    unreachable!()
+                };
+                index.read_rows(
+                    (self.bytes / self.stride as u64) as usize,
+                    &mut self.window.data[offset..],
+                )
+            });
+            if let Err(error) = result {
+                self.window.data.truncate(offset);
+                return Err(error.into());
+            }
+            self.bytes = end_bytes;
+            self.eof = end == self.layout.image.height;
+            return Ok((true, (needed / self.stride) as u32, 0));
+        }
         if self.needs_rewind || start < self.window.base {
             self.reader
                 .with_dependent_mut(|_, producer| *producer = Producer::Finished);
@@ -1080,6 +1169,127 @@ mod tests {
     use super::*;
     use crate::x_object::asset::short_rows::{image, pdf};
     use std::io::Write;
+
+    fn crop(grid: (u32, u32), first: u32, end: u32) -> ImageRequest<'static> {
+        ImageRequest {
+            plane: Plane::Image,
+            grid,
+            window: [2, first, grid.0 - 1, end],
+            cancel: None,
+        }
+    }
+
+    #[test]
+    fn progressive_rewind_reuses_checkpoints_after_eof_and_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let jpeg = include_bytes!("../../../tests/fixtures/progressive-gray.jpg");
+        let doc = pdf(&[("/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode", jpeg)]);
+        let asset = image(&doc).asset(None);
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        let grid = (512, 512);
+        let last = crop(grid, 511, 512);
+        let middle = crop(grid, 386, 389);
+        let expected = asset.open(None).unwrap().request(&middle).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let set_limit = |source: &mut ImageSource, limit| {
+            let count = polls.clone();
+            count.store(0, Ordering::Relaxed);
+            source
+                .bands
+                .as_mut()
+                .unwrap()
+                .reader
+                .with_dependent_mut(|_, p| {
+                    let Producer::Progressive(reader) = p else {
+                        panic!()
+                    };
+                    reader.set_cancel(move || count.fetch_add(1, Ordering::Relaxed) >= limit);
+                });
+        };
+        set_limit(&mut source, usize::MAX);
+        source.request(&middle).unwrap();
+        let cold = polls.load(Ordering::Relaxed);
+        source.request(&last).unwrap();
+        let retained = source.checkpoint_bytes();
+        let band = source.bands.as_ref().unwrap();
+        assert!(band.eof && band.scratch.is_empty() && retained > size_of::<Bands>());
+        set_limit(&mut source, 1);
+        assert!(matches!(
+            source.request(&middle),
+            Err(RequestError::Cancelled)
+        ));
+        assert!(source.checkpoint_bytes() >= retained);
+        set_limit(&mut source, cold / 2);
+        let resumed = source.request(&middle).unwrap();
+        assert_eq!(resumed.data, expected.data);
+        assert_eq!(resumed.rows_decoded, 3);
+        assert!(polls.load(Ordering::Relaxed) > 0);
+        let band = source.bands.as_ref().unwrap();
+        assert!(!band.eof && !band.needs_rewind);
+        assert_eq!((band.window.base, band.bytes), (386 * 512, 389 * 512));
+        let active = band.open_bytes();
+        assert!(source.checkpoint_bytes() < active);
+        let scratch = source.request_scratch(Plane::Image, grid).unwrap()(last.window);
+        assert!(scratch + source.checkpoint_bytes() >= active);
+    }
+
+    #[test]
+    fn progressive_budget_and_mask_rewinds() {
+        let gray = include_bytes!("../../../tests/fixtures/progressive-gray.jpg").as_slice();
+        let cmyk = include_bytes!("../../../tests/fixtures/progressive-cmyk.jpg").as_slice();
+        for (dict, data) in [
+            (
+                "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode /SMask 4 0 R",
+                gray,
+            ),
+            (
+                "/Width 65 /Height 67 /CS /DeviceCMYK /BPC 8 /Filter /DCTDecode /SMask 4 0 R",
+                cmyk,
+            ),
+        ] {
+            let doc = pdf(&[
+                (dict, data),
+                ("/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode", gray),
+            ]);
+            let asset = image(&doc).asset(None);
+            let mut reference = asset.open(None).unwrap();
+            let limit = reference.bands.as_ref().unwrap().open_bytes();
+            assert!(matches!(
+                asset.open_for_regions(None, |n| n < limit),
+                Err(RequestError::Budget)
+            ));
+            let mut fallback = asset.open_for_regions(None, |n| n <= limit).unwrap();
+            assert!(!fallback.retarget_jpeg(None));
+            let mut source = asset
+                .open_for_regions(None, |n| n <= limit + (64 << 10))
+                .unwrap();
+            assert!(source.bands.as_ref().unwrap().progressive());
+            assert!(
+                source
+                    .bands
+                    .as_ref()
+                    .unwrap()
+                    .mask
+                    .as_ref()
+                    .unwrap()
+                    .progressive()
+            );
+            assert!(source.retarget_jpeg(Some((8, 8))));
+            for plane in [Plane::Image, Plane::Mask] {
+                let Some(p) = source.layout().plane(plane).copied() else {
+                    continue;
+                };
+                for y in [p.height - 7, p.height / 2, 1] {
+                    let mut request = crop((p.width, p.height), y, y + 7);
+                    request.plane = plane;
+                    let expected = reference.request(&request).unwrap().data;
+                    assert_eq!(source.request(&request).unwrap().data, expected);
+                    assert_eq!(fallback.request(&request).unwrap().data, expected);
+                    assert!(source.checkpoint_bytes() < limit + (64 << 10));
+                }
+            }
+        }
+    }
 
     #[test]
     fn indexed_jpeg_overview_is_one_shot() {

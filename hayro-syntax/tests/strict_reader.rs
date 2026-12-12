@@ -626,3 +626,37 @@ fn jpeg_preflight_preserves_cancellation() {
         Err(DecodeFailure::Cancelled)
     ));
 }
+
+#[cfg(feature = "images")]
+#[test]
+fn progressive_strip_storage_tracks_live_allocations() {
+    let mut source = include_bytes!("fixtures/progressive-65x67.jpg").to_vec();
+    let sof = source.windows(2).position(|m| m == [0xff, 0xc2]).unwrap();
+    source[sof + 5..sof + 7].copy_from_slice(&u16::MAX.to_be_bytes());
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width: 65,
+        height: 67,
+        num_components: Some(3),
+        ..Default::default()
+    };
+    let mut row = vec![0; 65 * 3];
+    for release in [false, true] {
+        let (reader, used) = allocations::measure(|| {
+            let rows = hayro_syntax::object::stream::JpegRows::new(
+                std::borrow::Cow::Borrowed(&source),
+                &hayro_syntax::object::Dict::default(),
+                &params,
+                None,
+            )
+            .unwrap();
+            let mut reader = Box::new(rows.into_progressive_regions(2 << 20).unwrap());
+            reader.read_rows(66, &mut row).unwrap();
+            if release {
+                reader.release_workspace();
+            }
+            reader
+        });
+        assert_eq!(reader.retained_bytes(), used.held);
+        assert!(reader.workspace_bytes() >= used.held);
+    }
+}

@@ -58,7 +58,7 @@ smallvec = { version = "1" }
 pdf-writer = { version = "0.15" }
 xmlwriter = { version = "0.1" }
 base64 = { version = "0.22" }
-zune-jpeg = { git = "https://github.com/Vantrongs/zune-image", rev = "0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c", default-features = false }
+zune-jpeg = { git = "https://github.com/Vantrongs/zune-image", rev = "706ad9bed83284e29e0f36d6820b3459a04c3b25", default-features = false }
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "png", "u8_pipeline"] }
 pic-scale = { version = "0.7.12", default-features = false }
 fearless_simd = "1.0.0"
@@ -128,7 +128,7 @@ overflow-checks = true
 
 [patch.crates-io]
 pdf-writer = { git = "https://github.com/Vantrongs/pdf-writer", rev = "15e40293264bd87bcde9c87972baa30a67e7623e" }
-zune-core = { git = "https://github.com/Vantrongs/zune-image", rev = "0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c" }
+zune-core = { git = "https://github.com/Vantrongs/zune-image", rev = "706ad9bed83284e29e0f36d6820b3459a04c3b25" }
 vello_cpu = { git = "https://github.com/Vantrongs/vello", rev = "b73d6416b9e9b94ebdb73238342c8201310f9baa" }
 vello_common = { git = "https://github.com/Vantrongs/vello", rev = "b73d6416b9e9b94ebdb73238342c8201310f9baa" }
 jpeg-encoder = { git = "https://github.com/Vantrongs/jpeg-encoder", rev = "41b2351d7ee6046a378e45b7ca2083300f37bf2d" }

@@ -355,7 +355,7 @@ pub struct ImageRegion {
     /// Maps `data`'s pixel grid (`0..width` × `0..height` of the window) onto the
     /// image's declared pixel grid.
     pub to_image: Affine,
-    /// The source rows the request decoded, including those it skipped through.
+    /// Source rows materialized by indexed readers or traversed by forward readers.
     pub rows_decoded: u32,
     /// Entropy MCUs visited by indexed JPEG producers during this request.
     pub mcus_decoded: usize,
@@ -458,7 +458,7 @@ impl ImageSource {
         self.decoded.is_none()
     }
 
-    /// Whether any producer serving the plane has a JPEG region index.
+    /// Whether a producer can seek directly to JPEG MCU columns and rows.
     pub fn is_region_indexed(&self, plane: Plane) -> bool {
         self.plane_layouts(plane)
             .into_iter()
@@ -613,6 +613,18 @@ impl ImageSource {
     }
 
     fn read_request(
+        &mut self,
+        request: &ImageRequest<'_>,
+        overview: Option<(u32, u32)>,
+    ) -> Result<(ImageRegion, Option<ImageRegion>), RequestError> {
+        let result = self.decode_request(request, overview);
+        if let Some(bands) = &mut self.bands {
+            bands.release_workspace();
+        }
+        result
+    }
+
+    fn decode_request(
         &mut self,
         request: &ImageRequest<'_>,
         overview: Option<(u32, u32)>,
