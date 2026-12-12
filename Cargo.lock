@@ -538,7 +538,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.5.0"
-source = "git+https://github.com/Vantrongs/vello?rev=3414d1724e5568b3b04284a07e23edbde543db37#3414d1724e5568b3b04284a07e23edbde543db37"
+source = "git+https://github.com/Vantrongs/vello?rev=b73d6416b9e9b94ebdb73238342c8201310f9baa#b73d6416b9e9b94ebdb73238342c8201310f9baa"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -1938,9 +1938,8 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.4.0"
-source = "git+https://github.com/Vantrongs/vello?rev=3414d1724e5568b3b04284a07e23edbde543db37#3414d1724e5568b3b04284a07e23edbde543db37"
+source = "git+https://github.com/Vantrongs/vello?rev=b73d6416b9e9b94ebdb73238342c8201310f9baa#b73d6416b9e9b94ebdb73238342c8201310f9baa"
 dependencies = [
- "arrayvec",
  "bytemuck",
  "fearless_simd",
  "fearless_simd_macros",
@@ -1955,7 +1954,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.4.0"
-source = "git+https://github.com/Vantrongs/vello?rev=3414d1724e5568b3b04284a07e23edbde543db37#3414d1724e5568b3b04284a07e23edbde543db37"
+source = "git+https://github.com/Vantrongs/vello?rev=b73d6416b9e9b94ebdb73238342c8201310f9baa#b73d6416b9e9b94ebdb73238342c8201310f9baa"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2317,7 +2316,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zune-core"
 version = "0.5.4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=94b8df2473f305bf29a182034ea6aeacf02cf41a#94b8df2473f305bf29a182034ea6aeacf02cf41a"
+source = "git+https://github.com/Vantrongs/zune-image?rev=0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c#0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c"
 
 [[package]]
 name = "zune-jpeg"
@@ -2331,7 +2330,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=94b8df2473f305bf29a182034ea6aeacf02cf41a#94b8df2473f305bf29a182034ea6aeacf02cf41a"
+source = "git+https://github.com/Vantrongs/zune-image?rev=0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c#0516ef5e5bd5ef63f47f9bb7235ce4987fb6fb6c"
 dependencies = [
  "memchr",
  "zune-core",
