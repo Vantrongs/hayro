@@ -291,9 +291,7 @@ impl Bands {
     ) -> Result<(), RequestError> {
         let separate = self.layout.mask.is_some();
         // Reserve both baseline indexes before sharing any space left for checkpoints.
-        let held = self
-            .own_retained_bytes()
-            .saturating_add(self.band_buffers());
+        let held = self.own_open_bytes();
         let mask_extra = if let Some(mask) = &mut self.mask {
             mask.prepare_index(separate, &|n| fits(held.saturating_add(n)))?
         } else {
@@ -314,13 +312,16 @@ impl Bands {
             return Ok(());
         }
         if color_extra.is_some() {
-            self.enable_progressive(obj, share)?;
+            let held = self.mask.as_ref().map_or(0, |mask| mask.open_bytes());
+            self.enable_progressive(obj, share, &|n| fits(held.saturating_add(n)))?;
         }
         if mask_extra.is_some() {
-            self.mask
-                .as_mut()
-                .unwrap()
-                .enable_progressive(obj.mask.as_deref().ok_or(RequestError::Failed)?, share)?;
+            let held = self.own_open_bytes();
+            self.mask.as_mut().unwrap().enable_progressive(
+                obj.mask.as_deref().ok_or(RequestError::Failed)?,
+                share,
+                &|n| fits(held.saturating_add(n)),
+            )?;
         }
         Ok(())
     }
@@ -365,6 +366,7 @@ impl Bands {
         &mut self,
         obj: &Samples<OwnedStream>,
         budget: usize,
+        fits: &dyn Fn(usize) -> bool,
     ) -> Result<(), RequestError> {
         let result = self.reader.with_dependent_mut(|_, producer| {
             let Producer::Jpeg(jpeg) = std::mem::replace(producer, Producer::Finished) else {
@@ -381,7 +383,7 @@ impl Bands {
             Ok(())
         });
         match result {
-            Err(RequestError::Budget | RequestError::Failed) => self.reopen(obj),
+            Err(RequestError::Budget | RequestError::Failed) => self.reopen_with_fits(obj, fits),
             _ => result,
         }
     }
@@ -420,9 +422,13 @@ impl Bands {
     }
 
     fn open_bytes(&self) -> usize {
-        self.retained_bytes()
+        self.own_open_bytes()
+            .saturating_add(self.mask.as_ref().map_or(0, |m| m.open_bytes()))
+    }
+
+    fn own_open_bytes(&self) -> usize {
+        self.own_retained_bytes()
             .saturating_add(self.band_buffers())
-            .saturating_add(self.mask.as_ref().map_or(0, |m| m.band_buffers()))
     }
 
     fn band_buffers(&self) -> usize {
@@ -605,25 +611,38 @@ impl Bands {
         keep(self) || self.mask.as_deref().is_some_and(keep)
     }
 
-    pub(super) fn rewind_plane(&mut self, plane: Plane) {
-        if plane == Plane::Image && !self.indexed() {
-            self.needs_rewind = true;
+    pub(super) fn handle_region_error(&mut self, plane: Plane, error: RequestError) {
+        if plane == Plane::Image {
+            self.handle_producer_error(error);
         }
         if let Some(mask) = &mut self.mask
             && (plane == Plane::Mask || self.layout.mask.is_none())
-            && !mask.indexed()
         {
-            mask.needs_rewind = true;
+            mask.handle_producer_error(error);
         }
     }
 
-    fn reopen(&mut self, obj: &Samples<OwnedStream>) -> Result<(), RequestError> {
+    fn handle_producer_error(&mut self, error: RequestError) {
+        if error == RequestError::Failed {
+            self.fail_producer();
+        } else {
+            self.needs_rewind = true;
+        }
+    }
+
+    fn reopen_with_fits(
+        &mut self,
+        obj: &Samples<OwnedStream>,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Result<(), RequestError> {
         self.reader
             .with_dependent_mut(|_, producer| *producer = Producer::Finished);
+        let budget = std::cell::Cell::new(0);
         self.reader = Self::producer(obj, &self.token, self.target, &|n| {
-            n <= self.producer_budget
+            record_approved(&budget, n, fits(n))
         })?
         .0;
+        self.producer_budget = budget.get();
         Ok(())
     }
 
@@ -672,30 +691,15 @@ impl Bands {
             });
             if let Err(error) = result {
                 self.window.data.truncate(offset);
-                let error = RequestError::from(error);
-                self.failed = error == RequestError::Failed;
-                return Err(error);
+                return Err(error.into());
             }
             self.bytes = end_bytes;
             self.eof = end == self.layout.image.height;
             return Ok((true, (needed / self.stride) as u32, 0));
         }
-        self.advance_forward(start, end_bytes, obj)
-            .inspect_err(|error| {
-                if *error == RequestError::Failed {
-                    self.fail_producer();
-                }
-            })
-    }
-
-    fn advance_forward(
-        &mut self,
-        start: u64,
-        end_bytes: u64,
-        obj: &Samples<OwnedStream>,
-    ) -> Result<(bool, u32, u64), RequestError> {
         if self.needs_rewind || start < self.window.base {
-            self.reopen(obj)?;
+            let budget = self.producer_budget;
+            self.reopen_with_fits(obj, &|n| n <= budget)?;
             self.needs_rewind = false;
             self.bytes = 0;
             self.eof = false;
@@ -1006,10 +1010,7 @@ impl Bands {
                 return self.samples(columns, rows.start, rows.end, obj);
             }
         })()
-        .inspect_err(|error| {
-            self.needs_rewind = *error != RequestError::Failed;
-            self.failed = *error == RequestError::Failed;
-        })
+        .inspect_err(|&error| self.handle_producer_error(error))
     }
 
     pub(super) fn visit_indexed(

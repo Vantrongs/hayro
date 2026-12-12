@@ -1106,6 +1106,48 @@ fn assert_plane_failure(
 }
 
 #[test]
+fn forward_only_recovers_readable_rows_after_mask_failure() {
+    let grid = (512, 512);
+    let mut mask = b"80".repeat(512 * 384);
+    mask.push(b'G');
+    let asset = forward_pair(
+        grid,
+        include_bytes!("fixtures/progressive-gray.jpg"),
+        &mask,
+        true,
+        false,
+    );
+    let prefix = jpeg_request(grid, [0, 0, 512, 257]);
+    let expected = asset.open(None).unwrap().request(&prefix).unwrap().data;
+    let mut source = asset.open_with_budget(None, |_| true).unwrap();
+    assert_eq!(
+        source.request(&jpeg_request(grid, [0, 0, 512, 512])).err(),
+        Some(hayro_interpret::RequestError::Failed)
+    );
+    assert_eq!(source.request(&prefix).unwrap().data, expected);
+}
+
+#[test]
+fn folded_sample_failure_stops_both_producers() {
+    let mask = progressive_gray(32, 512);
+    let dict = "/Width 32 /Height 512 /BPC 8";
+    for separate in [false, true] {
+        let asset = image_asset(
+            &format!("{dict} /Decode [] /SMask 6 0 R"),
+            &[128; 32 * 512],
+            Some((
+                &format!("{dict} /Filter /DCTDecode /Interpolate {separate}"),
+                &mask,
+            )),
+        );
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        assert!(source.retarget_jpeg(None));
+        let req = jpeg_request((32, 512), [0, 0, 1, 1]);
+        assert_plane_failure(&asset, source, req, separate.then_some(Plane::Mask));
+    }
+}
+
+#[test]
 fn folded_forward_failure_stops_both_producers() {
     for (grid, jpeg, overview) in [
         ((8, 8), gray_jpeg(), Some((1, 1))),
@@ -1480,6 +1522,37 @@ fn progressive_pair_retargets_only_healthy_planes_after_trailer_failure() {
             }
         }
     }
+}
+
+#[test]
+fn progressive_mask_fallback_includes_the_live_color_in_the_budget() {
+    let mask = progressive_gray(32, 512);
+    let truncated = mask.strip_suffix(&[0xff, 0xd9]).unwrap();
+    let prefix = (0..4).fold(truncated.to_vec(), |data, _| {
+        miniz_oxide::deflate::compress_to_vec_zlib(&data, 1)
+    });
+    let asset = image_asset(
+        "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode /SMask 6 0 R",
+        include_bytes!("fixtures/progressive-gray.jpg"),
+        Some((
+            "/Width 32 /Height 512 /BPC 8 /Filter [/Fl /Fl /Fl /Fl /DCTDecode]",
+            &prefix,
+        )),
+    );
+    let limit = forward_limit(&asset) + (1 << 10);
+    assert_eq!(
+        asset.open_for_regions(None, |n| n <= limit).err(),
+        Some(hayro_interpret::RequestError::Budget)
+    );
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    let req = ImageRequest {
+        plane: Plane::Mask,
+        ..jpeg_request((32, 512), [0, 511, 32, 512])
+    };
+    assert_eq!(
+        source.request(&req).unwrap().data,
+        asset.open(None).unwrap().request(&req).unwrap().data
+    );
 }
 
 #[test]

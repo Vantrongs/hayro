@@ -738,7 +738,7 @@ impl ImageSource {
                     Ok(result) => result,
                     Err(error) => {
                         if bands.has_region_state() {
-                            bands.rewind_plane(request.plane);
+                            bands.handle_region_error(request.plane, error);
                             return Err(error);
                         }
                         self.retry_scratch = Some(Box::new(
