@@ -1220,6 +1220,219 @@ fn progressive_gray(width: u16, height: u16) -> Vec<u8> {
     jpeg
 }
 
+fn jpeg_rows(data: &[u8], width: u32, height: u32) -> hayro_syntax::object::stream::JpegRows<'_> {
+    use hayro_syntax::object::stream::{ImageDecodeParams, JpegRows};
+    JpegRows::new(
+        std::borrow::Cow::Borrowed(data),
+        &hayro_syntax::object::Dict::default(),
+        &ImageDecodeParams {
+            width,
+            height,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn progressive_single_checkpoint_keeps_random_access() {
+    for (width, height) in [(32, 72), (512, 128), (512, 4096)] {
+        let jpeg = progressive_gray(width, height);
+        let asset = asset(
+            &format!("/Width {width} /Height {height} /BPC 8 /Filter /DCTDecode"),
+            &jpeg,
+        );
+        let limit = if height == 4096 {
+            forward_limit(&asset) + 512
+        } else {
+            usize::MAX
+        };
+        let mut source = asset.open_for_regions(None, |n| n <= limit).unwrap();
+        let mut reference = asset.open(None).unwrap();
+        let grid = (u32::from(width), u32::from(height));
+        for y in [grid.1 - 1, 1] {
+            let req = jpeg_request(grid, [0, y, grid.0, y + 1]);
+            let actual = source.request(&req).unwrap();
+            assert_eq!(actual.rows_decoded, 1, "{grid:?}");
+            assert_eq!(actual.data, reference.request(&req).unwrap().data);
+        }
+    }
+}
+
+#[test]
+fn progressive_short_truncated_frame_keeps_forward_preview() {
+    let jpeg = include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg");
+    let asset = asset(
+        "/Width 65 /Height 67 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+        jpeg.strip_suffix(&[0xff, 0xd9]).unwrap(),
+    );
+    let limit = forward_limit(&asset);
+    let req = jpeg_request((65, 67), [0, 66, 65, 67]);
+    let expected = asset.open(None).unwrap().request(&req).unwrap();
+    for cap in [limit, limit + 1, usize::MAX] {
+        let mut source = asset.open_for_regions(None, |n| n <= cap).unwrap();
+        assert!(!source.retarget_jpeg(None));
+        let actual = source.request(&req).unwrap();
+        assert_eq!(actual.rows_decoded, 67);
+        assert_eq!(actual.data, expected.data);
+    }
+}
+
+#[test]
+fn progressive_pair_keeps_both_indexes_across_adjacent_caps() {
+    let mask = progressive_gray(1, 4096);
+    let asset = image_asset(
+        "/Width 65 /Height 67 /CS /DeviceCMYK /BPC 8 /Filter /DCTDecode /SMask 6 0 R",
+        include_bytes!("fixtures/progressive-cmyk.jpg"),
+        Some(("/Width 1 /Height 4096 /BPC 8 /Filter /DCTDecode", &mask)),
+    );
+    let rows = jpeg_rows(&mask, 1, 4096);
+    let forward_scratch = 64 * rows.stride();
+    let forward = forward_limit(&asset);
+    let base = forward
+        + rows
+            .progressive_fixed_bytes()
+            .saturating_sub(rows.retained_bytes() + forward_scratch);
+    for cap in [forward + 8191, forward + 8192, base + 8191, base + 8192] {
+        let mut source = asset.open_for_regions(None, |n| n <= cap).unwrap();
+        for (plane, grid) in [(Plane::Image, (65, 67)), (Plane::Mask, (1, 4096))] {
+            let req = ImageRequest {
+                plane,
+                ..jpeg_request(grid, [0, grid.1 - 1, grid.0, grid.1])
+            };
+            let actual = source.request(&req).unwrap();
+            assert_eq!(actual.rows_decoded, 1, "{plane:?} at {cap} (base {base})");
+            assert_eq!(
+                actual.data,
+                asset.open(None).unwrap().request(&req).unwrap().data
+            );
+        }
+    }
+}
+
+#[test]
+fn progressive_sparse_rewind_polls_borrowed_cancel_before_completing() {
+    let jpeg = progressive_gray(512, 4096);
+    let slot = jpeg_rows(&progressive_gray(512, 128), 512, 128)
+        .into_progressive_regions(usize::MAX)
+        .unwrap()
+        .max_checkpoint_bytes();
+    let dict = "/Width 512 /Height 4096 /BPC 8 /Filter /DCTDecode";
+    for asset in [
+        asset(dict, &jpeg),
+        image_asset(
+            "/Width 512 /Height 4096 /BPC 8 /SMask 6 0 R",
+            &vec![127; 512 * 4096],
+            Some((dict, &jpeg)),
+        ),
+    ] {
+        let cap = forward_limit(&asset) + 2 * slot;
+        let open = || asset.open_for_regions(None, |n| n <= cap).unwrap();
+        let mut source = open();
+        let last = jpeg_request((512, 4096), [0, 4095, 512, 4096]);
+        let middle = jpeg_request((512, 4096), [0, 2047, 512, 2048]);
+        let polls = std::cell::Cell::new(0);
+        let poll = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        let cold = ImageRequest {
+            cancel: Some(&poll),
+            ..last
+        };
+        let expected = open().request(&last).unwrap();
+        let initial = source.checkpoint_bytes();
+        let actual = source.request(&cold).unwrap();
+        assert_eq!(source.checkpoint_bytes() - initial, 512 + 2 * slot);
+        assert_eq!(actual.rows_decoded, 1);
+        assert_eq!(expected.rows_decoded, 1);
+        assert_eq!(actual.data, expected.data);
+        assert!(polls.get() >= 512);
+        assert_eq!(source.request(&cold).unwrap().rows_decoded, 0);
+        polls.set(0);
+        let cancelled = source.request(&ImageRequest {
+            cancel: Some(&|| {
+                poll();
+                polls.get() == 5
+            }),
+            ..middle
+        });
+        assert_eq!(
+            cancelled.err(),
+            Some(hayro_interpret::RequestError::Cancelled)
+        );
+        assert_eq!(polls.get(), 5);
+        polls.set(0);
+        let retry = source
+            .request(&ImageRequest {
+                cancel: Some(&poll),
+                ..middle
+            })
+            .unwrap();
+        assert!(polls.get() >= 256);
+        assert_eq!(retry.rows_decoded, 1);
+        assert_eq!(
+            retry.data,
+            asset.open(None).unwrap().request(&middle).unwrap().data
+        );
+    }
+}
+
+#[test]
+fn progressive_pair_retargets_only_healthy_planes_after_trailer_failure() {
+    let mut baseline = Vec::new();
+    jpeg_encoder::Encoder::new(&mut baseline, 80)
+        .encode(&[128; 32 * 512], 32, 512, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    let progressive = progressive_gray(32, 512);
+    let dict = "/Width 32 /Height 512 /BPC 8 /Filter /DCTDecode";
+    for (good, bad) in [(&baseline, &progressive), (&progressive, &baseline)] {
+        let mut bad = bad.clone();
+        bad.push(b'X');
+        for (color, mask, failed, healthy) in [
+            (&bad, good, Plane::Image, Plane::Mask),
+            (good, &bad, Plane::Mask, Plane::Image),
+        ] {
+            for separate in [false, true] {
+                let asset = image_asset(
+                    &format!("{dict} /SMask 6 0 R"),
+                    color,
+                    Some((&format!("{dict} /Interpolate {separate}"), mask)),
+                );
+                let mut source = asset.open_for_regions(None, |_| true).unwrap();
+                let req = ImageRequest {
+                    plane: if separate { failed } else { Plane::Image },
+                    ..jpeg_request((32, 512), [0, 511, 32, 512])
+                };
+                assert_eq!(
+                    source.request(&req).err(),
+                    Some(hayro_interpret::RequestError::Failed)
+                );
+                assert_eq!(source.retarget_jpeg(None), separate);
+                let (retry, used) = allocations::measure(|| {
+                    source.request(&ImageRequest {
+                        cancel: Some(&|| panic!("retried failed plane")),
+                        ..req
+                    })
+                });
+                assert_eq!(retry.err(), Some(hayro_interpret::RequestError::Failed));
+                assert_eq!(used.count, 0);
+                if separate {
+                    let other = ImageRequest {
+                        plane: healthy,
+                        ..req
+                    };
+                    assert_eq!(
+                        source.request(&other).unwrap().data,
+                        asset.open(None).unwrap().request(&other).unwrap().data
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn progressive_mask_cannot_spend_the_baseline_index_budget() {
     use hayro_syntax::object::stream::{ImageDecodeParams, JpegRows};

@@ -326,12 +326,14 @@ impl<'a> JpegRows<'a> {
         Ok(self)
     }
 
-    /// Whether this frame supports seekable progressive strips at the selected scale.
+    /// Whether this frame supports progressive checkpoints at the selected scale.
     pub fn can_index_progressive(&mut self) -> Result<bool, DecodeFailure> {
         if matches!(self.colorspace, ColorSpace::MultiBand(_)) {
             return Ok(false);
         }
-        self.decoder.can_index_progressive().map_err(decode_failure)
+        self.decoder
+            .can_checkpoint_progressive()
+            .map_err(decode_failure)
     }
 
     /// Upper bound for the progressive workspace with no checkpoint slots.
@@ -570,6 +572,23 @@ impl ProgressiveJpegRegions<'_> {
         self.decoder
             .read_rows(first, output)
             .map_err(decode_failure)?;
+        self.finish_rows(output)
+    }
+
+    /// Reads packed rows while polling for cancellation at strip boundaries.
+    pub fn read_rows_with_poll(
+        &mut self,
+        first: usize,
+        output: &mut [u8],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DecodeFailure> {
+        self.decoder
+            .read_rows_with_poll(first, output, is_cancelled)
+            .map_err(decode_failure)?;
+        self.finish_rows(output)
+    }
+
+    fn finish_rows(&self, output: &mut [u8]) -> Result<(), DecodeFailure> {
         if self.eoi_offset().is_some_and(|end| end != self.extent) {
             return Err(DecodeFailure::ImageDecode);
         }
@@ -604,6 +623,11 @@ impl ProgressiveJpegRegions<'_> {
             .saturating_add(self.owned)
             .saturating_add(self.cancel_bytes)
             .saturating_add(self.decoder.retained_bytes())
+    }
+
+    /// Maximum checkpoint storage excluding the fixed directory.
+    pub fn max_checkpoint_bytes(&self) -> usize {
+        self.decoder.max_checkpoint_bytes()
     }
 
     /// Total decoder budget including owned input and pending checkpoint growth.

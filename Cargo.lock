@@ -2316,7 +2316,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zune-core"
 version = "0.5.4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=706ad9bed83284e29e0f36d6820b3459a04c3b25#706ad9bed83284e29e0f36d6820b3459a04c3b25"
+source = "git+https://github.com/Vantrongs/zune-image?rev=c1347c57798d02e2e8121be694df243625bbee7d#c1347c57798d02e2e8121be694df243625bbee7d"
 
 [[package]]
 name = "zune-jpeg"
@@ -2330,7 +2330,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/Vantrongs/zune-image?rev=706ad9bed83284e29e0f36d6820b3459a04c3b25#706ad9bed83284e29e0f36d6820b3459a04c3b25"
+source = "git+https://github.com/Vantrongs/zune-image?rev=c1347c57798d02e2e8121be694df243625bbee7d#c1347c57798d02e2e8121be694df243625bbee7d"
 dependencies = [
  "memchr",
  "zune-core",
