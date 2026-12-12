@@ -314,14 +314,13 @@ impl Bands {
             return Ok(());
         }
         if color_extra.is_some() {
-            self.enable_progressive(obj, separate, share)?;
+            self.enable_progressive(obj, share)?;
         }
         if mask_extra.is_some() {
-            self.mask.as_mut().unwrap().enable_progressive(
-                obj.mask.as_deref().ok_or(RequestError::Failed)?,
-                separate,
-                share,
-            )?;
+            self.mask
+                .as_mut()
+                .unwrap()
+                .enable_progressive(obj.mask.as_deref().ok_or(RequestError::Failed)?, share)?;
         }
         Ok(())
     }
@@ -355,7 +354,8 @@ impl Bands {
             Ok(None)
         });
         if separate && result == Err(RequestError::Failed) {
-            self.fail_index();
+            self.fail_producer();
+            self.decoder_scratch = 0;
             return Ok(None);
         }
         result
@@ -364,7 +364,6 @@ impl Bands {
     fn enable_progressive(
         &mut self,
         obj: &Samples<OwnedStream>,
-        separate: bool,
         budget: usize,
     ) -> Result<(), RequestError> {
         let result = self.reader.with_dependent_mut(|_, producer| {
@@ -382,19 +381,16 @@ impl Bands {
             Ok(())
         });
         match result {
-            Err(RequestError::Budget) => self.reopen(obj),
-            Err(RequestError::Failed) if separate => {
-                self.fail_index();
-                Ok(())
-            }
+            Err(RequestError::Budget | RequestError::Failed) => self.reopen(obj),
             _ => result,
         }
     }
 
-    fn fail_index(&mut self) {
+    fn fail_producer(&mut self) {
         self.reader
             .with_dependent_mut(|_, p| *p = Producer::Finished);
-        self.decoder_scratch = 0;
+        self.scratch = Vec::new();
+        self.window = Window::default();
         self.failed = true;
     }
 
@@ -684,6 +680,20 @@ impl Bands {
             self.eof = end == self.layout.image.height;
             return Ok((true, (needed / self.stride) as u32, 0));
         }
+        self.advance_forward(start, end_bytes, obj)
+            .inspect_err(|error| {
+                if *error == RequestError::Failed {
+                    self.fail_producer();
+                }
+            })
+    }
+
+    fn advance_forward(
+        &mut self,
+        start: u64,
+        end_bytes: u64,
+        obj: &Samples<OwnedStream>,
+    ) -> Result<(bool, u32, u64), RequestError> {
         if self.needs_rewind || start < self.window.base {
             self.reopen(obj)?;
             self.needs_rewind = false;

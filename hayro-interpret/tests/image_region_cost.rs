@@ -1048,52 +1048,83 @@ fn cancellation_on_the_final_jpeg_stripe_preserves_only_the_healthy_overview() {
     assert_eq!(overview.unwrap().data, [128]);
 }
 
-fn folded_forward_asset(
+fn forward_pair(
+    (width, height): (u32, u32),
     jpeg: &[u8],
     samples: &[u8],
     jpeg_color: bool,
+    separate: bool,
 ) -> hayro_interpret::ImageAsset {
-    let jpeg = (GRAY_JPEG_DICT, jpeg);
-    let forward = ("/Width 8 /Height 8 /BPC 8 /Filter /ASCIIHexDecode", samples);
+    let dict = format!("/Width {width} /Height {height} /BPC 8");
+    let jpeg = ("DCTDecode", jpeg);
+    let forward = ("ASCIIHexDecode", samples);
     let (color, mask) = if jpeg_color {
         (jpeg, forward)
     } else {
         (forward, jpeg)
     };
-    image_asset(&format!("{} /SMask 6 0 R", color.0), color.1, Some(mask))
+    image_asset(
+        &format!("{dict} /Filter /{} /SMask 6 0 R", color.0),
+        color.1,
+        Some((
+            &format!("{dict} /Filter /{} /Interpolate {separate}", mask.0),
+            mask.1,
+        )),
+    )
+}
+
+fn assert_plane_failure(
+    asset: &hayro_interpret::ImageAsset,
+    mut source: hayro_interpret::ImageSource,
+    req: ImageRequest<'_>,
+    healthy: Option<Plane>,
+) {
+    assert_eq!(
+        source.request(&req).err(),
+        Some(hayro_interpret::RequestError::Failed)
+    );
+    assert_eq!(source.overview_grid(req.plane), None);
+    assert_eq!(source.retarget_jpeg(None), healthy.is_some());
+    let (retry, used) = allocations::measure(|| {
+        source.request(&ImageRequest {
+            cancel: Some(&|| panic!("retried failed plane")),
+            ..req
+        })
+    });
+    assert_eq!(retry.err(), Some(hayro_interpret::RequestError::Failed));
+    assert_eq!(used.count, 0);
+    if let Some(healthy) = healthy {
+        let other = ImageRequest {
+            plane: healthy,
+            ..req
+        };
+        assert_eq!(
+            source.request(&other).unwrap().data,
+            asset.open(None).unwrap().request(&other).unwrap().data
+        );
+    }
 }
 
 #[test]
 fn folded_forward_failure_stops_both_producers() {
-    let jpeg = gray_jpeg();
-    let req = jpeg_request((8, 8), [0, 0, 1, 1]);
-    for jpeg_color in [true, false] {
-        let asset = folded_forward_asset(&jpeg, b"G", jpeg_color);
-        let mut source = asset.open_for_regions(None, |_| true).unwrap();
-        let polls = std::cell::Cell::new(0);
-        let count = || {
-            polls.set(polls.get() + 1);
-            false
-        };
-        assert_eq!(source.overview_grid(Plane::Image), Some((1, 1)));
-        assert!(matches!(
-            source.request(&ImageRequest {
-                cancel: Some(&count),
-                ..req
-            }),
-            Err(hayro_interpret::RequestError::Failed)
-        ));
-        assert_eq!(source.overview_grid(Plane::Image), None);
-        assert!(!source.retarget_jpeg(None));
-        let before_retry = polls.get();
-        let (retry, used) = allocations::measure(|| {
-            source.request(&ImageRequest {
-                cancel: Some(&count),
-                ..req
-            })
-        });
-        assert!(matches!(retry, Err(hayro_interpret::RequestError::Failed)));
-        assert_eq!((polls.get() - before_retry, used.count), (0, 0));
+    for (grid, jpeg, overview) in [
+        ((8, 8), gray_jpeg(), Some((1, 1))),
+        ((32, 512), progressive_gray(32, 512), None),
+    ] {
+        for (healthy, failed) in [(Plane::Image, Plane::Mask), (Plane::Mask, Plane::Image)] {
+            for separate in [false, true] {
+                let asset = forward_pair(grid, &jpeg, b"G", healthy == Plane::Image, separate);
+                let mut source = asset.open_for_regions(None, |_| true).unwrap();
+                let req = ImageRequest {
+                    plane: if separate { failed } else { Plane::Image },
+                    ..jpeg_request(grid, [0, 0, 1, 1])
+                };
+                let jpeg_plane = if separate { healthy } else { Plane::Image };
+                assert_eq!(source.overview_grid(jpeg_plane), overview);
+                assert!(source.retarget_jpeg(None));
+                assert_plane_failure(&asset, source, req, separate.then_some(healthy));
+            }
+        }
     }
 }
 
@@ -1156,7 +1187,7 @@ fn folded_forward_cancellation_survives_a_token_reset_and_can_retry() {
     let jpeg = gray_jpeg();
     let req = jpeg_request((8, 8), [0, 0, 1, 1]);
     for jpeg_color in [true, false] {
-        let asset = folded_forward_asset(&jpeg, &b"80".repeat(64), jpeg_color);
+        let asset = forward_pair(req.grid, &jpeg, &b"80".repeat(64), jpeg_color, false);
         let open = || asset.open_for_regions(None, |_| true).unwrap();
         let polls = std::cell::Cell::new(0);
         let next_poll = || {
@@ -1261,21 +1292,61 @@ fn progressive_single_checkpoint_keeps_random_access() {
 }
 
 #[test]
-fn progressive_short_truncated_frame_keeps_forward_preview() {
+fn progressive_truncated_frame_keeps_forward_preview() {
+    use hayro_syntax::object::{ObjectIdentifier, Stream, stream::ImageDecodeParams};
+
     let jpeg = include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg");
-    let asset = asset(
+    let short = asset(
         "/Width 65 /Height 67 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
         jpeg.strip_suffix(&[0xff, 0xd9]).unwrap(),
     );
-    let limit = forward_limit(&asset);
-    let req = jpeg_request((65, 67), [0, 66, 65, 67]);
-    let expected = asset.open(None).unwrap().request(&req).unwrap();
-    for cap in [limit, limit + 1, usize::MAX] {
-        let mut source = asset.open_for_regions(None, |n| n <= cap).unwrap();
-        assert!(!source.retarget_jpeg(None));
-        let actual = source.request(&req).unwrap();
-        assert_eq!(actual.rows_decoded, 67);
-        assert_eq!(actual.data, expected.data);
+    let jpeg = progressive_gray(512, 512);
+    let truncated = jpeg.strip_suffix(&[0xff, 0xd9]).unwrap();
+    let dict = "/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode";
+    for (bytes, valid) in [(jpeg.as_slice(), true), (truncated, false)] {
+        let file = common::one_page(32, "", vec![common::stream(dict, bytes)]);
+        let (pdf, _) = Pdf::with_evidence(file, "").unwrap();
+        let stream: Stream<'_> = pdf.xref().get(ObjectIdentifier::new(4, 0)).unwrap();
+        let params = ImageDecodeParams {
+            width: 512,
+            height: 512,
+            num_components: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            stream
+                .verify_jpeg_rows(&params, &|_| true, &mut |_| {})
+                .is_ok(),
+            valid
+        );
+    }
+    let masked = |separate| {
+        image_asset(
+            "/Width 512 /Height 512 /BPC 8 /SMask 6 0 R",
+            &vec![127; 512 * 512],
+            Some((&format!("{dict} /Interpolate {separate}"), truncated)),
+        )
+    };
+    for (asset, plane) in [
+        (short, Plane::Image),
+        (asset(dict, truncated), Plane::Image),
+        (masked(false), Plane::Image),
+        (masked(true), Plane::Mask),
+    ] {
+        let limit = forward_limit(&asset);
+        let (w, h) = (asset.width(), asset.height());
+        let req = ImageRequest {
+            plane,
+            ..jpeg_request((w, h), [0, h - 1, w, h])
+        };
+        let expected = asset.open(None).unwrap().request(&req).unwrap();
+        for cap in [limit, limit + 1, usize::MAX] {
+            let mut source = asset.open_for_regions(None, |n| n <= cap).unwrap();
+            assert!(!source.retarget_jpeg(None));
+            let actual = source.request(&req).unwrap();
+            assert_eq!(actual.rows_decoded, h);
+            assert_eq!(actual.data, expected.data);
+        }
     }
 }
 
@@ -1400,34 +1471,12 @@ fn progressive_pair_retargets_only_healthy_planes_after_trailer_failure() {
                     color,
                     Some((&format!("{dict} /Interpolate {separate}"), mask)),
                 );
-                let mut source = asset.open_for_regions(None, |_| true).unwrap();
+                let source = asset.open_for_regions(None, |_| true).unwrap();
                 let req = ImageRequest {
                     plane: if separate { failed } else { Plane::Image },
                     ..jpeg_request((32, 512), [0, 511, 32, 512])
                 };
-                assert_eq!(
-                    source.request(&req).err(),
-                    Some(hayro_interpret::RequestError::Failed)
-                );
-                assert_eq!(source.retarget_jpeg(None), separate);
-                let (retry, used) = allocations::measure(|| {
-                    source.request(&ImageRequest {
-                        cancel: Some(&|| panic!("retried failed plane")),
-                        ..req
-                    })
-                });
-                assert_eq!(retry.err(), Some(hayro_interpret::RequestError::Failed));
-                assert_eq!(used.count, 0);
-                if separate {
-                    let other = ImageRequest {
-                        plane: healthy,
-                        ..req
-                    };
-                    assert_eq!(
-                        source.request(&other).unwrap().data,
-                        asset.open(None).unwrap().request(&other).unwrap().data
-                    );
-                }
+                assert_plane_failure(&asset, source, req, separate.then_some(healthy));
             }
         }
     }
