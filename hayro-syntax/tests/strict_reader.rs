@@ -640,23 +640,36 @@ fn progressive_strip_storage_tracks_live_allocations() {
         ..Default::default()
     };
     let mut row = vec![0; 65 * 3];
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for release in [false, true] {
-        let (reader, used) = allocations::measure(|| {
-            let rows = hayro_syntax::object::stream::JpegRows::new(
-                std::borrow::Cow::Borrowed(&source),
-                &hayro_syntax::object::Dict::default(),
-                &params,
-                None,
-            )
-            .unwrap();
-            let mut reader = Box::new(rows.into_progressive_regions(2 << 20).unwrap());
-            reader.read_rows(66, &mut row).unwrap();
-            if release {
-                reader.release_workspace();
-            }
-            reader
-        });
-        assert_eq!(reader.retained_bytes(), used.held);
-        assert!(reader.workspace_bytes() >= used.held);
+        let mut base = None;
+        for (cancel, replace) in [
+            (None, false),
+            (Some(token.clone()), false),
+            (Some(token.clone()), true),
+        ] {
+            let (reader, used) = allocations::measure(|| {
+                let rows = hayro_syntax::object::stream::JpegRows::new(
+                    std::borrow::Cow::Borrowed(&source),
+                    &hayro_syntax::object::Dict::default(),
+                    &params,
+                    cancel,
+                )
+                .unwrap();
+                let mut reader = Box::new(rows.into_progressive_regions(2 << 20).unwrap());
+                if replace {
+                    reader.set_cancel(|| false);
+                }
+                reader.read_rows(66, &mut row).unwrap();
+                if release {
+                    reader.release_workspace();
+                }
+                reader
+            });
+            assert_eq!(reader.retained_bytes(), used.held);
+            assert!(reader.workspace_bytes() >= used.held);
+            let (held, workspace) = *base.get_or_insert((used.held, reader.workspace_bytes()));
+            assert_eq!(reader.workspace_bytes() - workspace, used.held - held);
+        }
     }
 }

@@ -114,7 +114,7 @@ impl ImageAsset {
         }) {
             Ok(mut bands) => {
                 if regions {
-                    bands.enable_regions(&fits)?;
+                    bands.enable_regions(obj, &fits)?;
                 }
                 return Ok(ImageSource {
                     asset: self.clone(),
@@ -688,7 +688,7 @@ impl ImageSource {
                     &self.asset.0.samples,
                     cols.clone(),
                     rows,
-                    poll,
+                    request.cancel,
                     |first, stripe| {
                         area.push_stripe(first, cols.clone(), stripe);
                         if let Some((_, overview)) = &mut extra {
@@ -733,7 +733,8 @@ impl ImageSource {
                 let end = y
                     .saturating_add(bands.request_rows(request.plane) as u32)
                     .min(rows.end);
-                let band = match bands.read_band(request.plane, &columns, y..end, obj) {
+                let result = bands.read_band(request.plane, &columns, y..end, obj, request.cancel);
+                let band = match result {
                     Ok(result) => result,
                     Err(error) => {
                         if bands.has_region_state() {

@@ -53,7 +53,10 @@ enum Producer<'a> {
     Packed(Vec<u8>),
     Jpeg(Box<JpegRows<'a>>),
     Indexed(Box<LazyJpegRegions<'a>>),
-    Progressive(Box<ProgressiveJpegRegions<'a>>),
+    Progressive {
+        index: Box<ProgressiveJpegRegions<'a>>,
+        reached: usize,
+    },
     Filter(Box<DecodedReader<'a>>),
 }
 
@@ -63,7 +66,7 @@ impl Producer<'_> {
             Self::Packed(bytes) => bytes.capacity(),
             Self::Jpeg(jpeg) => jpeg.retained_bytes(),
             Self::Indexed(jpeg) => jpeg.retained_bytes(),
-            Self::Progressive(jpeg) => jpeg.retained_bytes(),
+            Self::Progressive { index, .. } => index.retained_bytes(),
             Self::Filter(f) => size_of_val(&**f) + f.retained_bytes(),
             _ => 0,
         }
@@ -286,21 +289,33 @@ impl Bands {
 
     pub(super) fn enable_regions(
         &mut self,
+        obj: &Samples<OwnedStream>,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<(), RequestError> {
-        let held = self
-            .own_retained_bytes()
-            .saturating_add(self.band_buffers());
         let separate = self.layout.mask.is_some();
-        if let Some(mask) = &mut self.mask {
-            mask.enable_index(separate, &|n| fits(held.saturating_add(n)))?;
+        // Both baseline indexes take priority over optional progressive checkpoints.
+        for progressive in [false, true] {
+            let held = self
+                .own_retained_bytes()
+                .saturating_add(self.band_buffers());
+            if let Some(mask) = &mut self.mask {
+                mask.enable_index(
+                    obj.mask.as_deref().ok_or(RequestError::Failed)?,
+                    separate,
+                    progressive,
+                    &|n| fits(held.saturating_add(n)),
+                )?;
+            }
+            self.enable_index(obj, separate, progressive, fits)?;
         }
-        self.enable_index(separate, fits)
+        Ok(())
     }
 
     fn enable_index(
         &mut self,
+        obj: &Samples<OwnedStream>,
         separate: bool,
+        progressive: bool,
         fits: &dyn Fn(usize) -> bool,
     ) -> Result<(), RequestError> {
         let held = self.open_bytes();
@@ -308,30 +323,48 @@ impl Bands {
             let Producer::Jpeg(jpeg) = producer else {
                 return Ok(());
             };
-            let progressive_budget = if let Some(bytes) = jpeg.index_scratch()? {
+            let checkpoints = if progressive {
+                if !jpeg.can_index_progressive()? {
+                    return Ok(());
+                }
+                let fixed = jpeg.progressive_fixed_bytes();
+                let other = held
+                    .saturating_sub(jpeg.retained_bytes())
+                    .saturating_sub(self.decoder_scratch);
+                let base = held.max(other.saturating_add(fixed));
+                let mut budget = MAX_PROGRESSIVE_CHECKPOINT_BYTES;
+                while !fits(base.saturating_add(budget)) {
+                    budget /= 2;
+                    if budget == 0 {
+                        return Ok(());
+                    }
+                }
+                Some((budget, fixed, other))
+            } else {
+                let Some(bytes) = jpeg.index_scratch()? else {
+                    return Ok(());
+                };
                 if !fits(held.saturating_add(bytes)) {
                     return Err(RequestError::Budget);
                 }
                 None
-            } else {
-                if !jpeg.can_index_progressive()? {
-                    return Ok(());
-                }
-                let mut bytes = MAX_PROGRESSIVE_CHECKPOINT_BYTES;
-                while !fits(held.saturating_add(bytes)) {
-                    bytes /= 2;
-                    if bytes == 0 {
-                        return Ok(());
-                    }
-                }
-                Some(bytes)
             };
             let Producer::Jpeg(jpeg) = std::mem::replace(producer, Producer::Finished) else {
                 unreachable!()
             };
-            *producer = if let Some(budget) = progressive_budget {
+            *producer = if let Some((budget, fixed, other)) = checkpoints {
+                let index = jpeg.into_progressive_regions(budget)?;
+                // Checkpoints allocate lazily, so only workspace beyond the directory proves capacity.
+                if index.workspace_bytes() <= fixed
+                    || !fits(other.saturating_add(index.workspace_bytes()))
+                {
+                    return Err(RequestError::Budget);
+                }
                 self.producer_budget = 0;
-                Producer::Progressive(Box::new(jpeg.into_progressive_regions(budget)?))
+                Producer::Progressive {
+                    index: Box::new(index),
+                    reached: 0,
+                }
             } else {
                 let index = jpeg.into_lazy_regions()?.ok_or(RequestError::Failed)?;
                 Producer::Indexed(Box::new(index))
@@ -339,6 +372,9 @@ impl Bands {
             self.decoder_scratch = 0;
             Ok(())
         });
+        if progressive && result == Err(RequestError::Budget) {
+            return self.reopen(obj);
+        }
         if separate && result == Err(RequestError::Failed) {
             self.reader
                 .with_dependent_mut(|_, p| *p = Producer::Finished);
@@ -346,11 +382,7 @@ impl Bands {
             self.failed = true;
             return Ok(());
         }
-        result?;
-        if self.progressive() && !fits(self.open_bytes()) {
-            return Err(RequestError::Budget);
-        }
-        Ok(())
+        result
     }
 
     pub(super) fn overview_grids(&self, fits: &dyn Fn(usize) -> bool) -> [Option<(u32, u32)>; 2] {
@@ -392,7 +424,7 @@ impl Bands {
             return self.decoder_scratch.saturating_add(window);
         }
         self.reader.with_dependent(|_, p| match p {
-            Producer::Progressive(index) => index
+            Producer::Progressive { index, .. } => index
                 .workspace_bytes()
                 .saturating_sub(index.retained_bytes())
                 .saturating_add(window.saturating_sub(self.window.data.capacity())),
@@ -484,7 +516,7 @@ impl Bands {
                 || self.mask.as_deref().is_some_and(Self::progressive);
         }
         if let Some(reusable) = self.reader.with_dependent(|_, p| match p {
-            Producer::Progressive(index) => Some(index.matches_target(hint)),
+            Producer::Progressive { index, .. } => Some(index.matches_target(hint)),
             _ => None,
         }) {
             return reusable;
@@ -539,12 +571,12 @@ impl Bands {
 
     fn progressive(&self) -> bool {
         self.reader
-            .with_dependent(|_, p| matches!(p, Producer::Progressive(_)))
+            .with_dependent(|_, p| matches!(p, Producer::Progressive { .. }))
     }
 
     pub(super) fn release_workspace(&mut self) {
         self.reader.with_dependent_mut(|_, producer| {
-            if let Producer::Progressive(index) = producer {
+            if let Producer::Progressive { index, .. } = producer {
                 index.release_workspace();
             }
         });
@@ -570,11 +602,22 @@ impl Bands {
         }
     }
 
+    fn reopen(&mut self, obj: &Samples<OwnedStream>) -> Result<(), RequestError> {
+        self.reader
+            .with_dependent_mut(|_, producer| *producer = Producer::Finished);
+        self.reader = Self::producer(obj, &self.token, self.target, &|n| {
+            n <= self.producer_budget
+        })?
+        .0;
+        Ok(())
+    }
+
     fn advance(
         &mut self,
         first: u32,
         end: u32,
         obj: &Samples<OwnedStream>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<(bool, u32, u64), RequestError> {
         use std::sync::atomic::Ordering;
         if self.token.load(Ordering::Relaxed) {
@@ -601,30 +644,39 @@ impl Bands {
             let needed = (end_bytes - self.bytes) as usize;
             self.window.data.reserve_exact(needed);
             self.window.data.resize(offset + needed, 0);
+            let next = (self.bytes / self.stride as u64) as usize;
             let result = self.reader.with_dependent_mut(|_, producer| {
-                let Producer::Progressive(index) = producer else {
+                let Producer::Progressive { index, reached } = producer else {
                     unreachable!()
                 };
-                index.read_rows(
-                    (self.bytes / self.stride as u64) as usize,
-                    &mut self.window.data[offset..],
-                )
+                let output = &mut self.window.data[offset..];
+                if let Some(poll) = cancel {
+                    let step = band_rows(self.stride);
+                    loop {
+                        if poll() {
+                            return Err(RequestError::Cancelled);
+                        }
+                        if next.saturating_sub(*reached) <= step {
+                            break;
+                        }
+                        index.read_rows(*reached + step - 1, &mut output[..self.stride])?;
+                        *reached += step;
+                    }
+                }
+                index.read_rows(next, output)?;
+                *reached = (*reached).max(end as usize);
+                Ok(())
             });
             if let Err(error) = result {
                 self.window.data.truncate(offset);
-                return Err(error.into());
+                return Err(error);
             }
             self.bytes = end_bytes;
             self.eof = end == self.layout.image.height;
             return Ok((true, (needed / self.stride) as u32, 0));
         }
         if self.needs_rewind || start < self.window.base {
-            self.reader
-                .with_dependent_mut(|_, producer| *producer = Producer::Finished);
-            self.reader = Self::producer(obj, &self.token, self.target, &|n| {
-                n <= self.producer_budget
-            })?
-            .0;
+            self.reopen(obj)?;
             self.needs_rewind = false;
             self.bytes = 0;
             self.eof = false;
@@ -795,11 +847,12 @@ impl Bands {
         columns: &std::ops::Range<u32>,
         rows: std::ops::Range<u32>,
         obj: &Samples<OwnedStream>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Band, RequestError> {
         let (first, end) = (rows.start, rows.end);
         let combined = self.mask.is_some() && self.layout.mask.is_none();
         let (ready, mut rows, mut bytes) = if plane == Plane::Image {
-            self.advance(first, end, obj)?
+            self.advance(first, end, obj, cancel)?
         } else {
             (true, 0, 0)
         };
@@ -811,8 +864,12 @@ impl Bands {
         let mut ready = ready;
         if ready && (plane == Plane::Mask || combined) {
             let mask = self.mask.as_mut().ok_or(RequestError::Failed)?;
-            let (done, m, n) =
-                mask.advance(first, end, obj.mask.as_deref().ok_or(RequestError::Failed)?)?;
+            let (done, m, n) = mask.advance(
+                first,
+                end,
+                obj.mask.as_deref().ok_or(RequestError::Failed)?,
+                cancel,
+            )?;
             ready = done;
             rows += m;
             bytes += n;
@@ -904,9 +961,10 @@ impl Bands {
         obj: &Samples<OwnedStream>,
         columns: &std::ops::Range<u32>,
         rows: std::ops::Range<u32>,
-        poll: &dyn Fn() -> bool,
+        cancel: Option<&dyn Fn() -> bool>,
         work: &mut Work,
     ) -> Result<Vec<u8>, RequestError> {
+        let poll = cancel.unwrap_or(&|| false);
         if self.indexed() {
             let mut data =
                 Vec::with_capacity(rows.len() * columns.len() * self.sample_format.channels());
@@ -922,7 +980,7 @@ impl Bands {
             if poll() {
                 return Err(RequestError::Cancelled);
             }
-            let (ready, advanced, inflated) = self.advance(rows.start, rows.end, obj)?;
+            let (ready, advanced, inflated) = self.advance(rows.start, rows.end, obj, cancel)?;
             work.rows += advanced;
             work.inflated += inflated;
             if ready {
@@ -941,9 +999,10 @@ impl Bands {
         obj: &Samples<OwnedStream>,
         columns: std::ops::Range<u32>,
         rows: std::ops::Range<u32>,
-        poll: &dyn Fn() -> bool,
+        cancel: Option<&dyn Fn() -> bool>,
         mut emit: impl FnMut(u32, &[u8]),
     ) -> Result<Work, RequestError> {
+        let poll = cancel.unwrap_or(&|| false);
         let mut work = Work {
             rows: rows.len() as u32,
             ..Work::default()
@@ -970,14 +1029,15 @@ impl Bands {
             let result = if self.indexed() {
                 self.visit_jpeg(obj, columns.clone(), rows, poll, |first, mut color| {
                     let end = first + (color.len() / (width * c)) as u32;
-                    let alpha = mask.companion(mask_obj, &columns, first..end, poll, &mut work)?;
+                    let alpha =
+                        mask.companion(mask_obj, &columns, first..end, cancel, &mut work)?;
                     emit(first, &combine(&mut color, &alpha, c, matte));
                     Ok(())
                 })
             } else {
                 mask.visit_jpeg(mask_obj, columns.clone(), rows, poll, |first, alpha| {
                     let end = first + (alpha.len() / width) as u32;
-                    let color = self.companion(obj, &columns, first..end, poll, &mut work)?;
+                    let color = self.companion(obj, &columns, first..end, cancel, &mut work)?;
                     emit(first, &self.combine(color, alpha, width, first));
                     Ok(())
                 })
@@ -1200,7 +1260,7 @@ mod tests {
                 .unwrap()
                 .reader
                 .with_dependent_mut(|_, p| {
-                    let Producer::Progressive(reader) = p else {
+                    let Producer::Progressive { index: reader, .. } = p else {
                         panic!()
                     };
                     reader.set_cancel(move || count.fetch_add(1, Ordering::Relaxed) >= limit);

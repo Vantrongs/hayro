@@ -87,6 +87,7 @@ pub struct JpegRows<'a> {
     strict: bool,
     extent: Option<usize>,
     owned_input_bytes: usize,
+    cancel_bytes: usize,
 }
 
 pub(crate) fn decode(
@@ -194,7 +195,10 @@ impl<'a> JpegRows<'a> {
             Cow::Borrowed(bytes) if repair => bytes.len(),
             _ => 0,
         };
-        if !fits(owned_input_bytes.saturating_add(size_of::<Self>())) {
+        let cancel = cancel.map(|token| move || token.load(Ordering::Relaxed));
+        let cancel_bytes = cancel.as_ref().map_or(0, arc_alloc_bytes);
+        let fixed = owned_input_bytes.saturating_add(cancel_bytes);
+        if !fits(fixed.saturating_add(size_of::<Self>())) {
             return Err(DecodeFailure::Budget);
         }
         if repair {
@@ -220,12 +224,12 @@ impl<'a> JpegRows<'a> {
         .set_max_height(u16::MAX as usize);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
         if let Some(cancel) = cancel {
-            decoder.set_cancel(move || cancel.load(Ordering::Relaxed));
+            decoder.set_cancel(cancel);
         }
         decoder.decode_headers().map_err(decode_failure)?;
 
         let header_bytes = size_of::<Self>().saturating_add(decoder.metadata_bytes());
-        if !fits(header_bytes.saturating_add(owned_input_bytes)) {
+        if !fits(header_bytes.saturating_add(fixed)) {
             return Err(DecodeFailure::Budget);
         }
 
@@ -283,6 +287,7 @@ impl<'a> JpegRows<'a> {
             strict,
             extent,
             owned_input_bytes,
+            cancel_bytes,
         })
     }
 
@@ -315,7 +320,7 @@ impl<'a> JpegRows<'a> {
         self.workspace = workspace
             .checked_add(self.decoder.metadata_bytes())
             .ok_or(DecodeFailure::Budget)?;
-        if !fits(self.workspace.saturating_add(self.owned_input_bytes)) {
+        if !fits(self.retained_bytes()) {
             return Err(DecodeFailure::Budget);
         }
         Ok(self)
@@ -323,7 +328,19 @@ impl<'a> JpegRows<'a> {
 
     /// Whether this frame supports seekable progressive strips at the selected scale.
     pub fn can_index_progressive(&mut self) -> Result<bool, DecodeFailure> {
+        if matches!(self.colorspace, ColorSpace::MultiBand(_)) {
+            return Ok(false);
+        }
         self.decoder.can_index_progressive().map_err(decode_failure)
+    }
+
+    /// Upper bound for the progressive workspace with no checkpoint slots.
+    pub fn progressive_fixed_bytes(&self) -> usize {
+        // StripCheckpoints keeps one starting offset per scan even with a zero budget.
+        let directory = self.decoder.options().jpeg_get_max_scans() * size_of::<usize>();
+        self.retained_bytes()
+            .saturating_add(size_of::<ProgressiveJpegRegions<'_>>() - size_of_val(&self.decoder))
+            .saturating_add(directory)
     }
 
     /// Opens progressive strips with a separate cap on checkpoint growth.
@@ -360,6 +377,7 @@ impl<'a> JpegRows<'a> {
             coded,
             colorspace: self.colorspace,
             owned: self.owned_input_bytes,
+            cancel_bytes: self.cancel_bytes,
             workspace,
         })
     }
@@ -384,6 +402,7 @@ impl<'a> JpegRows<'a> {
             extent,
             scale,
             owned: self.owned_input_bytes,
+            cancel_bytes: self.cancel_bytes,
             failed: false,
         };
         reader.check_extent()?;
@@ -392,7 +411,9 @@ impl<'a> JpegRows<'a> {
 
     /// Upper bound for the entropy index while it is being built.
     pub fn index_scratch(&mut self) -> Result<Option<usize>, DecodeFailure> {
-        if !self.decoder.can_index().map_err(decode_failure)? {
+        if matches!(self.colorspace, ColorSpace::MultiBand(_))
+            || !self.decoder.can_index().map_err(decode_failure)?
+        {
             return Ok(None);
         }
         let (extent, interval) = self.index_header()?;
@@ -420,7 +441,9 @@ impl<'a> JpegRows<'a> {
 
     /// Bytes reserved for the decoder workspace and owned compressed input.
     pub fn retained_bytes(&self) -> usize {
-        self.owned_input_bytes.saturating_add(self.workspace)
+        self.owned_input_bytes
+            .saturating_add(self.workspace)
+            .saturating_add(self.cancel_bytes)
     }
 
     /// Coded pixels per reduced-IDCT output sample on each axis.
@@ -537,6 +560,7 @@ pub struct ProgressiveJpegRegions<'a> {
     coded: (usize, usize),
     colorspace: ColorSpace,
     owned: usize,
+    cancel_bytes: usize,
     workspace: usize,
 }
 
@@ -565,6 +589,7 @@ impl ProgressiveJpegRegions<'_> {
 
     /// Replaces the cancellation check for subsequent reads.
     pub fn set_cancel(&mut self, cancel: impl Fn() -> bool + Send + Sync + 'static) {
+        self.cancel_bytes = arc_alloc_bytes(&cancel);
         self.decoder.set_cancel(cancel);
     }
 
@@ -577,12 +602,13 @@ impl ProgressiveJpegRegions<'_> {
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(self.owned)
+            .saturating_add(self.cancel_bytes)
             .saturating_add(self.decoder.retained_bytes())
     }
 
     /// Total decoder budget including owned input and pending checkpoint growth.
     pub fn workspace_bytes(&self) -> usize {
-        self.workspace
+        self.workspace.saturating_add(self.cancel_bytes)
     }
 }
 
@@ -592,6 +618,7 @@ pub struct LazyJpegRegions<'a> {
     extent: usize,
     failed: bool,
     owned: usize,
+    cancel_bytes: usize,
     scale: JpegScale,
 }
 
@@ -615,6 +642,7 @@ impl LazyJpegRegions<'_> {
     /// Bytes retained by the decoder, its checkpoints and owned input.
     pub fn retained_bytes(&self) -> usize {
         self.owned
+            .saturating_add(self.cancel_bytes)
             .saturating_add(2 * size_of::<Self>())
             .saturating_add(self.decoder.metadata_bytes())
             .saturating_add(self.decoder.checkpoint_bytes())
@@ -721,6 +749,15 @@ impl LazyJpegRegions<'_> {
 
 // A marker buffer may double on growth, and a redefined Huffman table saves the first SOS tables.
 const TABLE_WORKSPACE: usize = 2 * u16::MAX as usize + size_of::<JpegRows<'static>>();
+
+fn arc_alloc_bytes<F>(_: &F) -> usize {
+    #[repr(C)]
+    struct Allocation<T> {
+        counts: [core::sync::atomic::AtomicUsize; 2],
+        value: T,
+    }
+    size_of::<Allocation<F>>()
+}
 
 fn sparse_index_bytes(columns: usize, rows: usize) -> usize {
     (rows * columns.div_ceil(32) * 128).min(2 << 20)

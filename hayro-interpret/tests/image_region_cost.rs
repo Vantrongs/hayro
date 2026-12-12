@@ -1196,6 +1196,199 @@ fn folded_forward_cancellation_survives_a_token_reset_and_can_retry() {
     }
 }
 
+fn forward_limit(asset: &hayro_interpret::ImageAsset) -> usize {
+    let limit = std::cell::Cell::new(0);
+    asset
+        .open_with_budget(None, |n| {
+            limit.set(limit.get().max(n));
+            true
+        })
+        .unwrap();
+    limit.get()
+}
+
+fn progressive_gray(width: u16, height: u16) -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 83);
+    encoder.set_progressive(true);
+    let samples: Vec<_> = (0..height)
+        .flat_map(|y| std::iter::repeat_n(y as u8, width as usize))
+        .collect();
+    encoder
+        .encode(&samples, width, height, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    jpeg
+}
+
+#[test]
+fn progressive_mask_cannot_spend_the_baseline_index_budget() {
+    use hayro_syntax::object::stream::{ImageDecodeParams, JpegRows};
+    let color = encoded_baseline(32, 4096, 0, jpeg_encoder::SamplingFactor::R_4_2_0);
+    let mask = progressive_gray(32, 4096);
+    let scratch = JpegRows::new(
+        std::borrow::Cow::Borrowed(&color),
+        &hayro_syntax::object::Dict::default(),
+        &ImageDecodeParams {
+            width: 32,
+            height: 4096,
+            num_components: Some(3),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap()
+    .index_scratch()
+    .unwrap()
+    .unwrap();
+    for separate in [false, true] {
+        let asset = image_asset(
+            "/Width 32 /Height 4096 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode /SMask 6 0 R",
+            &color,
+            Some((
+                &format!(
+                    "/Width 32 /Height 4096 /BPC 8 /Filter /DCTDecode /Interpolate {separate}"
+                ),
+                &mask,
+            )),
+        );
+        let limit = forward_limit(&asset) + scratch;
+        assert!(matches!(
+            asset.open_for_regions(None, |n| n < limit),
+            Err(hayro_interpret::RequestError::Budget)
+        ));
+        let mut source = asset.open_for_regions(None, |n| n <= limit).unwrap();
+        assert!(source.is_region_indexed(Plane::Image));
+        assert_eq!(source.layout().mask.is_some(), separate);
+        let mut reference = asset.open(None).unwrap();
+        for plane in [Plane::Image, Plane::Mask] {
+            if plane == Plane::Mask && !separate {
+                continue;
+            }
+            for y in [4093, 73] {
+                let request = ImageRequest {
+                    plane,
+                    ..jpeg_request((32, 4096), [1, y, 31, y + 3])
+                };
+                assert_eq!(
+                    source.request(&request).unwrap().data,
+                    reference.request(&request).unwrap().data
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn progressive_admission_keeps_forward_rows_until_a_checkpoint_fits() {
+    for width in [1, 32] {
+        let jpeg = progressive_gray(width, 4096);
+        let asset = asset(
+            &format!("/Width {width} /Height 4096 /BPC 8 /Filter /DCTDecode"),
+            &jpeg,
+        );
+        let limit = forward_limit(&asset);
+        for budget in [limit, limit + 1] {
+            let mut source = asset.open_for_regions(None, |n| n <= budget).unwrap();
+            assert!(!source.retarget_jpeg(None));
+            for y in [2047, 2048] {
+                let request = jpeg_request((u32::from(width), 4096), [0, y, 1, y + 1]);
+                assert_eq!(
+                    source.request(&request).unwrap().rows_decoded,
+                    if y == 2047 { 2048 } else { 1 }
+                );
+            }
+        }
+        assert!(
+            asset
+                .open_for_regions(None, |_| true)
+                .unwrap()
+                .retarget_jpeg(None)
+        );
+    }
+}
+
+#[test]
+fn progressive_cold_seek_polls_borrowed_cancel_and_allows_retry() {
+    let gray = include_bytes!("fixtures/progressive-gray.jpg");
+    for (asset, size) in [
+        (
+            asset(
+                "/Width 6000 /Height 6000 /CS /DeviceRGB /BPC 8 /Filter /DCTDecode",
+                include_bytes!("fixtures/progressive-6000x6000.jpg"),
+            ),
+            6000,
+        ),
+        (
+            image_asset(
+                "/Width 512 /Height 512 /BPC 8 /SMask 6 0 R",
+                &vec![127; 512 * 512],
+                Some(("/Width 512 /Height 512 /BPC 8 /Filter /DCTDecode", gray)),
+            ),
+            512,
+        ),
+    ] {
+        let mut source = asset.open_for_regions(None, |_| true).unwrap();
+        assert!(source.retarget_jpeg(None));
+        let token = source.cancel_token().unwrap();
+        let request = jpeg_request((size, size), [0, size - 1, size, size]);
+        let polls = std::cell::Cell::new(0);
+        let cancel = || {
+            polls.set(polls.get() + 1);
+            polls.get() == 4
+        };
+        assert_eq!(
+            source
+                .request(&ImageRequest {
+                    cancel: Some(&cancel),
+                    ..request
+                })
+                .err(),
+            Some(hayro_interpret::RequestError::Cancelled)
+        );
+        assert_eq!(polls.get(), 4);
+        assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+        let expected = asset.open(None).unwrap().request(&request).unwrap();
+        let retry = source.request(&request).unwrap();
+        assert_eq!(retry.rows_decoded, 1);
+        assert_eq!(retry.data, expected.data);
+    }
+}
+
+#[test]
+fn two_ink_progressive_jpeg_keeps_forward_rows() {
+    let mut jpeg = progressive_gray(8, 8);
+    let sof = jpeg.windows(2).position(|m| m == [0xff, 0xc2]).unwrap();
+    jpeg[sof + 3] += 3;
+    jpeg[sof + 9] = 2;
+    jpeg.splice(sof + 13..sof + 13, [2, 0x11, 0]);
+    let sos = jpeg.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+    let mut second = jpeg[sos..jpeg.len() - 2].to_vec();
+    for (i, marker) in jpeg[sos..].windows(2).enumerate() {
+        if marker == [0xff, 0xda] {
+            second[i + 5] = 2;
+        }
+    }
+    jpeg.splice(jpeg.len() - 2..jpeg.len() - 2, second);
+    let asset = from_objects(vec![
+        common::stream("", b"/I Do"),
+        common::stream(
+            "/Subtype /Image /Width 8 /Height 8 /BPC 8 /Filter /DCTDecode /ColorSpace [/DeviceN [/A /B] /DeviceGray 6 0 R]",
+            &jpeg,
+        ),
+        common::stream(
+            "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+            b"{ add 2 div }",
+        ),
+    ]);
+    let mut reference = asset.open(None).unwrap();
+    assert!(reference.is_streamed());
+    let request = jpeg_request((8, 8), [0, 0, 8, 8]);
+    let expected = reference.request(&request).unwrap();
+    let mut source = asset.open_for_regions(None, |_| true).unwrap();
+    assert!(!source.retarget_jpeg(None));
+    assert_eq!(source.request(&request).unwrap().data, expected.data);
+}
+
 #[test]
 fn progressive_crops_and_scale_changes_match_forward_rows() {
     use jpeg_encoder::SamplingFactor::{R_4_2_0, R_4_4_4};
@@ -1273,13 +1466,12 @@ fn progressive_mask_resumes_as_a_baseline_stripe_companion() {
 #[test]
 fn jpeg_row_readers_preserve_samples_without_an_mcu_index() {
     let wide = baseline(0, jpeg_encoder::SamplingFactor::F_4_1);
-    for (jpeg, w, h, progressive) in [
-        (wide.as_slice(), 547, 99, false),
+    for (jpeg, w, h) in [
+        (wide.as_slice(), 547, 99),
         (
             include_bytes!("../../hayro-syntax/tests/fixtures/progressive-65x67.jpg").as_slice(),
             65,
             67,
-            true,
         ),
     ] {
         let asset = asset(
@@ -1296,7 +1488,7 @@ fn jpeg_row_readers_preserve_samples_without_an_mcu_index() {
                 indexed.request(&req).unwrap().data,
                 sequential.request(&req).unwrap().data
             );
-            assert_eq!(indexed.retarget_jpeg(None), progressive);
+            assert!(!indexed.retarget_jpeg(None));
             assert!(!indexed.retarget_jpeg(Some((1, 1))));
         }
     }
